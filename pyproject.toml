@@ -1,0 +1,79 @@
+[project]
+name = "calorie-tracker"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Serhii", email = "kozlovsergiy2004@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+calorie-tracker = "calorie_tracker:main"
+
+[build-system]
+requires = ["uv_build>=0.13.9,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+    "ty>=0.0.107",
+]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = [
+    "E",      # pycodestyle: помилки стилю
+    "W",      # pycodestyle: попередження
+    "F",      # pyflakes: невикористані імпорти, невідомі імена
+    "I",      # isort: порядок імпортів
+    "N",      # pep8-naming: іменування
+    "UP",     # pyupgrade: сучасний синтаксис
+    "ANN",    # flake8-annotations: обов'язкові анотації типів
+    "ASYNC",  # flake8-async: блокуючі виклики в async-коді
+    "B",      # flake8-bugbear: типові баги
+    "BLE",    # flake8-blind-except: заборона except Exception
+    "C4",     # flake8-comprehensions: спрощення comprehensions
+    "C90",    # mccabe: складність функцій
+    "DTZ",    # flake8-datetimez: дати лише з часовим поясом
+    "PT",     # flake8-pytest-style: стиль тестів
+    "PTH",    # flake8-use-pathlib: pathlib замість os.path
+    "RET",    # flake8-return: зайві гілки та return
+    "S",      # flake8-bandit: безпека
+    "SIM",    # flake8-simplify: спрощення коду
+    "PL",     # pylint
+    "RUF",    # правила Ruff
+]
+ignore = [
+    "E501",    # довжиною рядка керує ruff format
+    "RUF001",  # кирилиця в рядках
+    "RUF002",  # кирилиця в docstring
+    "RUF003",  # кирилиця в коментарях
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = [
+    "S101",     # assert у тестах
+    "PLR2004",  # числові літерали в перевірках
+]
+
+[tool.ty.src]
+include = ["src", "tests"]
+
+[tool.ty.terminal]
+error-on-warning = true
+
+[tool.pytest]
+minversion = "9.0"
+strict = true
+testpaths = ["tests"]
+addopts = ["-ra", "--import-mode=importlib"]
+filterwarnings = ["error"]
