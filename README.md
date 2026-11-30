@@ -1,7 +1,7 @@
 # CalorieTrack — мікросервіси (ЛР2 SOA)
 
 Хмарна ІС обліку калорій, розбита на мікросервіси за bounded contexts з `task.md`.
-Звіт до лабораторної — [`docs/REPORT.md`](docs/REPORT.md).
+Кожна лабораторна — в окремій гілці (`lab2`, `lab3`, …).
 
 ## Склад
 
@@ -27,6 +27,17 @@ docker compose down -v              # зупинити й видалити да�
 ```
 
 Swagger кожного сервісу: `http://localhost:8088/api/<service>/docs`.
+
+## ЛР3: SAGA, Transactional Outbox та Inbox
+
+Додавання запису в щоденник — SAGA з оркестрацією в diary-service:
+
+1. diary зберігає запис як `PENDING`, створює сагу з дедлайном і кладе `FoodEntryAdded` в outbox (одна транзакція), відповідає `202 Accepted` + `saga_id`;
+2. analytics через inbox застосовує запис і відповідає `EntryRecorded` (outbox) — або кидає `ImplausibleIntakeError` (> 10 000 ккал/день), і повідомлення йде в DLQ;
+3. diary підтверджує запис (`CONFIRMED`) або компенсує його (`CANCELLED` + `FoodEntryCancelled`) за повідомленням у DLQ чи по таймауту (`SAGA_TIMEOUT_SECONDS`, 15 с).
+
+Журнал саги: `GET /api/diary/diary/sagas/{saga_id}`. Демо всіх сценаріїв: `./scripts/demo_saga.sh`.
+Схема БД змінилась відносно ЛР2, тому перед першим запуском: `docker compose down -v`.
 
 ## Розробка
 

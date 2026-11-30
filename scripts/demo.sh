@@ -60,7 +60,9 @@ run "curl -s -X POST $GW/api/diary/diary/$USER_ID/$DAY/entries -H 'Content-Type:
   -d '{\"product_id\":\"$OATS\",\"meal_type\":\"BREAKFAST\",\"grams\":250}' | tee $TMP_ENTRY | jq ."
 ENTRY_ID=$(jq -r .entry.id "$TMP_ENTRY")
 run "curl -s -X POST $GW/api/diary/diary/$USER_ID/$DAY/entries -H 'Content-Type: application/json' \
-  -d '{\"product_id\":\"$CHOCO\",\"meal_type\":\"SNACK\",\"grams\":200}' | jq '{day_totals, limit_kcal, limit_exceeded, trace}'"
+  -d '{\"product_id\":\"$CHOCO\",\"meal_type\":\"SNACK\",\"grams\":200}' | jq '{entry: {product: .entry.product_name, status: .entry.status}, saga_id, trace}'"
+sleep 3
+run "curl -s $GW/api/diary/diary/$USER_ID/$DAY | jq '{entries: [.entries[] | {product_name, status}], totals_kcal: .totals.kcal, limit_kcal}'"
 run "curl -s -X POST $GW/api/goals/goals/$USER_ID/weights -H 'Content-Type: application/json' -d '{\"weight_kg\":79.4}' | jq -c ."
 sleep 2
 echo "Хто опублікував і хто спожив події (outbox relay -> RabbitMQ -> консьюмери):"
