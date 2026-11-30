@@ -12,9 +12,9 @@ queue subscriptions) and ``create_app`` adds the infrastructure:
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
-from typing import Annotated
+from typing import Annotated, Any
 
 import httpx
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
@@ -25,6 +25,7 @@ from starlette.middleware.base import RequestResponseEndpoint
 from calorie_tracker.shared.config import Settings
 from calorie_tracker.shared.db import Base, create_schema, make_engine, make_sessionmaker
 from calorie_tracker.shared.discovery import ConsulClient, ServiceClient, ServiceUnavailableError
+from calorie_tracker.shared.inbox import InboxMessage
 from calorie_tracker.shared.messaging import Broker, Subscription
 from calorie_tracker.shared.outbox import OutboxMessage, run_outbox_relay
 
@@ -59,6 +60,7 @@ class ServiceContext:
 
 type ContextHook = Callable[[ServiceContext], Awaitable[None]]
 type SubscriptionFactory = Callable[[ServiceContext], Sequence[Subscription]]
+type Worker = Callable[[ServiceContext], Coroutine[Any, Any, None]]
 
 
 @dataclass(frozen=True)
@@ -67,9 +69,11 @@ class ServiceDefinition:
     routers: Sequence[APIRouter] = ()
     models: Sequence[type[Base]] = ()
     uses_outbox: bool = False
+    uses_inbox: bool = False
     public: bool = True
     subscriptions: SubscriptionFactory | None = None
     on_startup: ContextHook | None = None
+    workers: Sequence[Worker] = ()
 
 
 def get_ctx(request: Request) -> ServiceContext:
@@ -182,7 +186,11 @@ async def _start(ctx: ServiceContext, definition: ServiceDefinition) -> list[asy
     if settings.database_url:
         ctx.engine = make_engine(settings.database_url)
         ctx.sessionmaker = make_sessionmaker(ctx.engine)
-        models = [*definition.models, *([OutboxMessage] if definition.uses_outbox else [])]
+        models = [
+            *definition.models,
+            *([OutboxMessage] if definition.uses_outbox else []),
+            *([InboxMessage] if definition.uses_inbox else []),
+        ]
         await create_schema(ctx.engine, models)
 
     await ctx.broker.connect()
@@ -192,6 +200,7 @@ async def _start(ctx: ServiceContext, definition: ServiceDefinition) -> list[asy
         tasks.append(asyncio.create_task(run_outbox_relay(ctx.sessionmaker, ctx.broker)))
     for sub in definition.subscriptions(ctx) if definition.subscriptions else ():
         await ctx.broker.subscribe(sub)
+    tasks.extend(asyncio.create_task(worker(ctx)) for worker in definition.workers)
 
     tags = gateway_tags(settings.service_name) if definition.public else []
     await _register_with_retry(ctx, tags)

@@ -5,8 +5,9 @@
 * Each consumer service owns a durable queue bound to the routing keys it needs.
   Several instances of one consumer share the queue and RabbitMQ hands messages
   out in turn (competing consumers).
-* A message that fails processing is rejected without requeue and lands in the
-  ``<queue>.dlq`` dead-letter queue.
+* A message that fails processing is rejected without requeue and is routed by the
+  ``calorietrack.dlx`` exchange to ``<queue>.dlq`` and to any other queue bound to
+  that dead-letter key, such as a saga orchestrator waiting for failures.
 """
 
 import asyncio
@@ -35,6 +36,23 @@ class Subscription:
     queue: str
     routing_keys: tuple[str, ...]
     handler: EventHandler
+    source: str = EXCHANGE
+
+
+def _exchange_type(name: str) -> aio_pika.ExchangeType:
+    return (
+        aio_pika.ExchangeType.DIRECT
+        if name == DEAD_LETTER_EXCHANGE
+        else aio_pika.ExchangeType.TOPIC
+    )
+
+
+def _death_reason(message: AbstractIncomingMessage) -> str | None:
+    deaths = message.headers.get("x-death")
+    if not isinstance(deaths, list) or not deaths:
+        return None
+    first = deaths[0]
+    return f"{first.get('reason')} from {first.get('queue')}" if isinstance(first, dict) else None
 
 
 class Broker:
@@ -84,7 +102,7 @@ class Broker:
         channel = await self._connection.channel()
         await channel.set_qos(prefetch_count=prefetch)
         exchange = await channel.declare_exchange(
-            EXCHANGE, aio_pika.ExchangeType.TOPIC, durable=True
+            sub.source, _exchange_type(sub.source), durable=True
         )
         dlx = await channel.declare_exchange(
             DEAD_LETTER_EXCHANGE, aio_pika.ExchangeType.DIRECT, durable=True
@@ -106,11 +124,12 @@ class Broker:
             async with message.process(requeue=False):
                 event = Event.model_validate_json(message.body)
                 log.info(
-                    "consumed %s from %s (producer=%s, id=%s)",
+                    "consumed %s from %s (producer=%s, id=%s%s)",
                     event.event_type,
                     sub.queue,
                     event.producer,
                     event.event_id,
+                    f", dead-lettered: {reason}" if (reason := _death_reason(message)) else "",
                 )
                 await sub.handler(event)
 

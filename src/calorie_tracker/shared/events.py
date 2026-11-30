@@ -19,6 +19,8 @@ class RoutingKey:
     FOOD_ENTRY_ADDED = "diary.food_entry.added"
     FOOD_ENTRY_REMOVED = "diary.food_entry.removed"
     DAILY_LIMIT_EXCEEDED = "diary.daily_limit.exceeded"
+    FOOD_ENTRY_CANCELLED = "diary.food_entry.cancelled"
+    ENTRY_RECORDED = "analytics.entry.recorded"
 
 
 class Event(BaseModel):
