@@ -85,5 +85,6 @@ def test_budget_stops_on_tool_calls_and_turns() -> None:
     with pytest.raises(BudgetExceededError, match="tool call limit"):
         budget.use_tool()
     budget.charge(1, 1)
+    budget.charge(1, 1)
     with pytest.raises(BudgetExceededError, match="turn limit"):
-        budget.charge(1, 1)
+        budget.ensure_turn_available()

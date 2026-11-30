@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 if [ -f .env ]; then set -a; . ./.env; set +a; fi
-: "${ANTHROPIC_API_KEY:?put ANTHROPIC_API_KEY into .env}"
+: "${GEMINI_API_KEY:?put GEMINI_API_KEY into .env}"
 
 GW=${GW:-http://localhost:8088}
 USER_ID=${USER_ID:-ai-$(date +%s)}

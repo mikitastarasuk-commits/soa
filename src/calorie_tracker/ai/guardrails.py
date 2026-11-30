@@ -163,6 +163,8 @@ class TokenBudget:
             raise BudgetExceededError(
                 f"output token budget exceeded: {self.output_tokens} > {self.max_output_tokens}"
             )
+
+    def ensure_turn_available(self) -> None:
         if self.turns >= self.max_turns:
             raise BudgetExceededError(f"turn limit reached: {self.turns}")
 

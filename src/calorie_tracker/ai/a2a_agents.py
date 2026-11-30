@@ -2,7 +2,7 @@
 
 * Diary Agent (producer): diary-service is the producer of LR3 - adding an entry
   starts the AddFoodEntry saga and publishes FoodEntryAdded. The agent exposes
-  this as A2A skills (log a meal, add a product to the catalog), driven by Claude
+  this as A2A skills (log a meal, add a product to the catalog), driven by Gemini
   with the producer-side tools only.
 * Nutrition Analyst Agent (consumer): analytics-service consumes those events.
   The agent reads statistics, the diary and the target, and integrates with the
@@ -16,12 +16,12 @@ agent binds every tool to that user. Guardrails are those of the assistant.
     uv run python -m calorie_tracker.ai.a2a_agents analyst    # :9102
 """
 
+import json
 import logging
 import os
 import sys
 from collections.abc import Callable
 
-import anthropic
 import httpx
 import uvicorn
 from a2a.client import A2ACardResolver, ClientConfig, create_client
@@ -47,12 +47,11 @@ from a2a.types import (
     SendMessageRequest,
     TaskState,
 )
-from anthropic import beta_async_tool
-from anthropic.lib.tools import ToolError
+from google.genai import errors
 from starlette.applications import Starlette
 
 from calorie_tracker.ai.api import CalorieTrackApi
-from calorie_tracker.ai.assistant import AnyTool, NutritionAssistant
+from calorie_tracker.ai.assistant import NutritionAssistant, ToolFn
 from calorie_tracker.ai.guardrails import TokenBudget, screen_user_input
 
 log = logging.getLogger(__name__)
@@ -172,8 +171,7 @@ async def send_to_agent(base_url: str, text: str, user_id: str) -> str:
     return answer or status
 
 
-def diary_agent_tool(base_url: str, user_id: str) -> AnyTool:
-    @beta_async_tool(strict=True)
+def diary_agent_tool(base_url: str, user_id: str) -> ToolFn:
     async def ask_diary_agent(request: str) -> str:
         """Ask the Diary Agent (A2A) to log food or add a product for the current user.
 
@@ -184,7 +182,7 @@ def diary_agent_tool(base_url: str, user_id: str) -> AnyTool:
             screen_user_input(request)
             return await send_to_agent(base_url, request, user_id)
         except (httpx.HTTPError, ValueError) as exc:
-            raise ToolError(f"Diary Agent unavailable: {exc}") from exc
+            return json.dumps({"error": f"Diary Agent unavailable: {exc}"}, ensure_ascii=False)
 
     return ask_diary_agent
 
@@ -219,9 +217,9 @@ class AssistantExecutor(AgentExecutor):
         api = CalorieTrackApi(self._gateway)
         try:
             result = await self._factory(api, user_id).run(get_message_text(message))
-        except anthropic.APIError as exc:
+        except errors.APIError as exc:
             await updater.update_status(
-                TaskState.TASK_STATE_FAILED, message=new_text_message(f"Claude API error: {exc}")
+                TaskState.TASK_STATE_FAILED, message=new_text_message(f"Gemini API error: {exc}")
             )
             return
         finally:
