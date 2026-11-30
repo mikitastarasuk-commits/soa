@@ -1,0 +1,121 @@
+x-app: &app
+  restart: unless-stopped
+  networks: [backend]
+  environment: &app-env
+    CONSUL_URL: http://consul:8500
+    RABBITMQ_URL: amqp://calorie:calorie@rabbitmq:5672/
+  depends_on: &app-deps
+    consul: { condition: service_healthy }
+    rabbitmq: { condition: service_healthy }
+    postgres: { condition: service_healthy }
+
+services:
+  gateway:
+    image: traefik:v3.3
+    command: --configFile=/etc/traefik/traefik.yml
+    volumes:
+      - ./docker/traefik/traefik.yml:/etc/traefik/traefik.yml:ro
+    ports:
+      - "8088:80"
+      - "8089:8080"
+    networks: [backend]
+    depends_on:
+      consul: { condition: service_healthy }
+    restart: unless-stopped
+
+  consul:
+    image: hashicorp/consul:1.20
+    command: agent -dev -client=0.0.0.0 -ui -log-level=warn
+    ports:
+      - "8500:8500"
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "consul", "members"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:4.1-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: calorie
+      RABBITMQ_DEFAULT_PASS: calorie
+    ports:
+      - "15672:15672"
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - ./docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - postgres-data:/var/lib/postgresql/data
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  catalog:
+    <<: *app
+    build: { context: ., args: { SERVICE: catalog } }
+    image: calorietrack/catalog
+    environment:
+      <<: *app-env
+      DATABASE_URL: postgresql+asyncpg://catalog:catalog@postgres:5432/catalog
+    deploy:
+      replicas: 2
+
+  goals:
+    <<: *app
+    build: { context: ., args: { SERVICE: goals } }
+    image: calorietrack/goals
+    environment:
+      <<: *app-env
+      DATABASE_URL: postgresql+asyncpg://goals:goals@postgres:5432/goals
+
+  diary:
+    <<: *app
+    build: { context: ., args: { SERVICE: diary } }
+    image: calorietrack/diary
+    environment:
+      <<: *app-env
+      DATABASE_URL: postgresql+asyncpg://diary:diary@postgres:5432/diary
+    deploy:
+      replicas: 2
+
+  analytics:
+    <<: *app
+    build: { context: ., args: { SERVICE: analytics } }
+    image: calorietrack/analytics
+    environment:
+      <<: *app-env
+      DATABASE_URL: postgresql+asyncpg://analytics:analytics@postgres:5432/analytics
+
+  notification:
+    <<: *app
+    build: { context: ., args: { SERVICE: notification } }
+    image: calorietrack/notification
+    depends_on:
+      consul: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+
+networks:
+  backend:
+
+volumes:
+  postgres-data:
+  rabbitmq-data:

@@ -1,0 +1,19 @@
+entryPoints:
+  web:
+    address: ":80"
+
+api:
+  dashboard: true
+  insecure: true
+
+providers:
+  consulCatalog:
+    exposedByDefault: false
+    refreshInterval: 3s
+    endpoint:
+      address: consul:8500
+
+log:
+  level: INFO
+
+accessLog: {}
