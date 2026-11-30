@@ -5,6 +5,38 @@ from enum import StrEnum
 from typing import Self
 
 
+class EntryStatus(StrEnum):
+    PENDING = "PENDING"
+    CONFIRMED = "CONFIRMED"
+    CANCELLED = "CANCELLED"
+
+
+class SagaStatus(StrEnum):
+    PENDING = "PENDING"
+    COMPLETED = "COMPLETED"
+    ABORTED = "ABORTED"
+
+
+class SagaStep(StrEnum):
+    STARTED = "SAGA_STARTED"
+    ENTRY_RESERVED = "ENTRY_RESERVED"
+    STATS_REQUESTED = "STATS_REQUESTED"
+    STATS_RECORDED = "STATS_RECORDED"
+    STATS_REJECTED = "STATS_REJECTED_DLQ"
+    TIMED_OUT = "TIMED_OUT"
+    COMPENSATION_STARTED = "COMPENSATION_STARTED"
+    ENTRY_CANCELLED = "ENTRY_CANCELLED"
+    ENTRY_CONFIRMED = "ENTRY_CONFIRMED"
+    COMPLETED = "SAGA_COMPLETED"
+    ABORTED = "SAGA_ABORTED"
+    LATE_REPLY_IGNORED = "LATE_REPLY_IGNORED"
+
+
+def saga_can_finish(status: SagaStatus) -> bool:
+    """Only a pending saga may complete or abort; later replies are ignored."""
+    return status is SagaStatus.PENDING
+
+
 class MealType(StrEnum):
     BREAKFAST = "BREAKFAST"
     LUNCH = "LUNCH"

@@ -31,6 +31,8 @@ def render(event: Event) -> tuple[str, str] | None:
             return p["user_id"], (
                 f"Денну норму перевищено: {p['total_kcal']:.0f} / {p['limit_kcal']} ккал ({p['date']})"
             )
+        case RoutingKey.FOOD_ENTRY_CANCELLED:
+            return p["user_id"], f"Запис «{p['product_name']}» скасовано: {p['reason']}"
         case RoutingKey.GOAL_SET:
             return p["user_id"], f"Ціль {p['goal_type']} збережено, норма {p['kcal']} ккал/добу"
         case RoutingKey.PRODUCT_CREATED:
@@ -57,6 +59,7 @@ def subscriptions(ctx: ServiceContext) -> list[Subscription]:
             queue="notification.events",
             routing_keys=(
                 RoutingKey.DAILY_LIMIT_EXCEEDED,
+                RoutingKey.FOOD_ENTRY_CANCELLED,
                 RoutingKey.GOAL_SET,
                 "catalog.product.*",
             ),

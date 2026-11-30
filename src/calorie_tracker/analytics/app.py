@@ -1,8 +1,11 @@
-"""analytics-service: a CQRS read model with daily stats and weight history.
+"""analytics-service: a CQRS read model and a participant of the AddFoodEntry saga.
 
-It is filled entirely from RabbitMQ events (FoodEntryAdded/Removed, WeightRecorded).
-The consumer is idempotent: ``event_id`` is stored in ``processed_events`` in the
-same transaction as the stats update, so at-least-once redelivery never double-counts.
+It is filled entirely from RabbitMQ events (FoodEntryAdded/Removed/Cancelled,
+WeightRecorded), each consumed once through the transactional inbox. Applying a
+FoodEntryAdded replies with EntryRecorded through the outbox; an implausible entry
+raises, the message is dead-lettered and diary-service compensates. Every entry id is
+claimed once in ``applied_entries``: a cancellation undoes what was applied, and a
+cancellation that overtakes its FoodEntryAdded leaves a tombstone that blocks it.
 """
 
 from datetime import date, datetime, timedelta
@@ -15,9 +18,12 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
-from calorie_tracker.shared.db import Base, utcnow
+from calorie_tracker.analytics.domain import ensure_plausible
+from calorie_tracker.shared.db import Base
 from calorie_tracker.shared.events import Event, RoutingKey
+from calorie_tracker.shared.inbox import consume_once
 from calorie_tracker.shared.messaging import Subscription
+from calorie_tracker.shared.outbox import add_event
 from calorie_tracker.shared.service import (
     Ctx,
     DbSession,
@@ -25,6 +31,8 @@ from calorie_tracker.shared.service import (
     ServiceDefinition,
     create_app,
 )
+
+NUTRIENTS = ("kcal", "protein", "fat", "carbs")
 
 
 class DailyStats(Base):
@@ -39,6 +47,21 @@ class DailyStats(Base):
     entries: Mapped[int] = mapped_column(default=0)
 
 
+class AppliedEntry(Base):
+    """A diary entry seen by analytics; ``revoked`` rows are tombstones of undone entries."""
+
+    __tablename__ = "applied_entries"
+
+    entry_id: Mapped[UUID] = mapped_column(primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64))
+    day: Mapped[date] = mapped_column(Date)
+    kcal: Mapped[float]
+    protein: Mapped[float]
+    fat: Mapped[float]
+    carbs: Mapped[float]
+    revoked: Mapped[bool] = mapped_column(default=False)
+
+
 class WeightPoint(Base):
     __tablename__ = "weight_history"
 
@@ -48,59 +71,96 @@ class WeightPoint(Base):
     recorded_at: Mapped[datetime]
 
 
-class ProcessedEvent(Base):
-    __tablename__ = "processed_events"
-
-    event_id: Mapped[UUID] = mapped_column(primary_key=True)
-    processed_at: Mapped[datetime] = mapped_column(default=utcnow)
-    processed_by: Mapped[str] = mapped_column(String(100))
-
-
-async def _first_delivery(session: AsyncSession, event: Event, consumer: str) -> bool:
-    result = await session.execute(
-        insert(ProcessedEvent)
-        .values(event_id=event.event_id, processed_by=consumer)
-        .on_conflict_do_nothing()
-        .returning(ProcessedEvent.event_id)
-    )
-    return result.scalar() is not None
-
-
-async def _apply_entry(session: AsyncSession, event: Event, sign: int) -> None:
-    p = event.payload
-    delta = {k: sign * float(p[k]) for k in ("kcal", "protein", "fat", "carbs")}
-    stmt = insert(DailyStats).values(
-        user_id=p["user_id"], day=date.fromisoformat(p["date"]), entries=sign, **delta
-    )
+async def _shift_stats(
+    session: AsyncSession, user_id: str, day: date, delta: dict[str, float], count: int
+) -> None:
+    stmt = insert(DailyStats).values(user_id=user_id, day=day, entries=count, **delta)
     await session.execute(
         stmt.on_conflict_do_update(
             index_elements=[DailyStats.user_id, DailyStats.day],
             set_={
                 **{k: getattr(DailyStats, k) + v for k, v in delta.items()},
-                "entries": DailyStats.entries + sign,
+                "entries": DailyStats.entries + count,
             },
         )
     )
 
 
+async def _claim(session: AsyncSession, event: Event, *, revoked: bool) -> bool:
+    p = event.payload
+    claimed = await session.scalar(
+        insert(AppliedEntry)
+        .values(
+            entry_id=UUID(p["entry_id"]),
+            user_id=p["user_id"],
+            day=date.fromisoformat(p["date"]),
+            revoked=revoked,
+            **{k: float(p[k]) for k in NUTRIENTS},
+        )
+        .on_conflict_do_nothing()
+        .returning(AppliedEntry.entry_id)
+    )
+    return claimed is not None
+
+
+async def _apply(session: AsyncSession, ctx: ServiceContext, event: Event) -> None:
+    p = event.payload
+    day = date.fromisoformat(p["date"])
+    if not await _claim(session, event, revoked=False):
+        return
+    stats = await session.get(DailyStats, (p["user_id"], day), with_for_update=True)
+    day_kcal = stats.kcal if stats else 0.0
+    ensure_plausible(day_kcal, float(p["kcal"]))
+    delta = {k: float(p[k]) for k in NUTRIENTS}
+    await _shift_stats(session, p["user_id"], day, delta, +1)
+    add_event(
+        session,
+        Event(
+            event_type="EntryRecorded",
+            routing_key=RoutingKey.ENTRY_RECORDED,
+            producer=ctx.producer,
+            payload={
+                "entry_id": p["entry_id"],
+                "saga_id": p.get("saga_id"),
+                "user_id": p["user_id"],
+                "date": p["date"],
+                "day_total_kcal": round(day_kcal + delta["kcal"], 1),
+            },
+        ),
+    )
+
+
+async def _unapply(session: AsyncSession, event: Event) -> None:
+    if await _claim(session, event, revoked=True):
+        return
+    applied = await session.get(AppliedEntry, UUID(event.payload["entry_id"]), with_for_update=True)
+    if applied is None or applied.revoked:
+        return
+    delta = {k: -getattr(applied, k) for k in NUTRIENTS}
+    await _shift_stats(session, applied.user_id, applied.day, delta, -1)
+    applied.revoked = True
+
+
 def subscriptions(ctx: ServiceContext) -> list[Subscription]:
-    async def handle(event: Event) -> None:
-        async with ctx.session() as session, session.begin():
-            if not await _first_delivery(session, event, ctx.producer):
-                return
-            match event.routing_key:
-                case RoutingKey.FOOD_ENTRY_ADDED:
-                    await _apply_entry(session, event, +1)
-                case RoutingKey.FOOD_ENTRY_REMOVED:
-                    await _apply_entry(session, event, -1)
-                case RoutingKey.WEIGHT_RECORDED:
-                    session.add(
-                        WeightPoint(
-                            user_id=event.payload["user_id"],
-                            weight_kg=event.payload["weight_kg"],
-                            recorded_at=event.occurred_at,
-                        )
+    async def process(session: AsyncSession, event: Event) -> None:
+        match event.routing_key:
+            case RoutingKey.FOOD_ENTRY_ADDED:
+                await _apply(session, ctx, event)
+            case RoutingKey.FOOD_ENTRY_REMOVED | RoutingKey.FOOD_ENTRY_CANCELLED:
+                await _unapply(session, event)
+            case RoutingKey.WEIGHT_RECORDED:
+                session.add(
+                    WeightPoint(
+                        user_id=event.payload["user_id"],
+                        weight_kg=event.payload["weight_kg"],
+                        recorded_at=event.occurred_at,
                     )
+                )
+
+    async def handle(event: Event) -> None:
+        if ctx.sessionmaker is None:
+            raise RuntimeError("analytics-service has no database")
+        await consume_once(ctx.sessionmaker, "analytics.events", event, process)
 
     return [
         Subscription(
@@ -179,7 +239,9 @@ app = create_app(
     ServiceDefinition(
         title="analytics-service",
         routers=[router],
-        models=[DailyStats, WeightPoint, ProcessedEvent],
+        models=[DailyStats, AppliedEntry, WeightPoint],
+        uses_outbox=True,
+        uses_inbox=True,
         subscriptions=subscriptions,
     )
 )

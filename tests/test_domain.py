@@ -1,10 +1,13 @@
 import pytest
 
+from calorie_tracker.analytics.domain import ImplausibleIntakeError, ensure_plausible
 from calorie_tracker.catalog.domain import is_valid_barcode
 from calorie_tracker.diary.domain import (
     FoodSnapshot,
     NutritionFacts,
+    SagaStatus,
     calculate_nutrition,
+    saga_can_finish,
     should_report_limit_exceeded,
     total,
 )
@@ -78,3 +81,20 @@ def test_daily_limit_exceeded_reported_once(
 )
 def test_barcode_checksum(code: str, valid: bool) -> None:
     assert is_valid_barcode(code) is valid
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [(SagaStatus.PENDING, True), (SagaStatus.COMPLETED, False), (SagaStatus.ABORTED, False)],
+)
+def test_only_pending_saga_can_finish(status: SagaStatus, expected: bool) -> None:
+    assert saga_can_finish(status) is expected
+
+
+def test_plausible_intake_is_accepted() -> None:
+    ensure_plausible(9000, 1000)
+
+
+def test_implausible_intake_is_rejected() -> None:
+    with pytest.raises(ImplausibleIntakeError, match="exceeds"):
+        ensure_plausible(9000, 1092)
