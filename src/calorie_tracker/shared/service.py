@@ -1,0 +1,251 @@
+"""Microservice chassis: lifecycle, Consul registration and shared endpoints.
+
+Each service describes itself with a ``ServiceDefinition`` (routers, tables,
+queue subscriptions) and ``create_app`` adds the infrastructure:
+
+* ``GET /health`` for the Consul health check and Docker HEALTHCHECK;
+* ``GET /whoami`` shows which instance served the request (load-balancing demo);
+* ``POST /chain`` runs a synchronous chain of calls between services;
+* ``X-Service`` / ``X-Instance`` headers on every response.
+"""
+
+import asyncio
+import contextlib
+import logging
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
+from typing import Annotated
+
+import httpx
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
+from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from starlette.middleware.base import RequestResponseEndpoint
+
+from calorie_tracker.shared.config import Settings
+from calorie_tracker.shared.db import Base, create_schema, make_engine, make_sessionmaker
+from calorie_tracker.shared.discovery import ConsulClient, ServiceClient, ServiceUnavailableError
+from calorie_tracker.shared.messaging import Broker, Subscription
+from calorie_tracker.shared.outbox import OutboxMessage, run_outbox_relay
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class ServiceContext:
+    settings: Settings
+    http: httpx.AsyncClient
+    consul: ConsulClient
+    broker: Broker
+    engine: AsyncEngine | None = None
+    sessionmaker: async_sessionmaker[AsyncSession] | None = None
+    _clients: dict[str, ServiceClient] = field(default_factory=dict)
+
+    def client(self, service_name: str) -> ServiceClient:
+        """Client for another service; one per process so its breaker state is shared."""
+        if service_name not in self._clients:
+            self._clients[service_name] = ServiceClient(service_name, self.consul, self.http)
+        return self._clients[service_name]
+
+    @property
+    def producer(self) -> str:
+        return f"{self.settings.service_name}@{self.settings.instance_id}"
+
+    def session(self) -> AsyncSession:
+        if self.sessionmaker is None:
+            raise RuntimeError(f"{self.settings.service_name} has no database")
+        return self.sessionmaker()
+
+
+type ContextHook = Callable[[ServiceContext], Awaitable[None]]
+type SubscriptionFactory = Callable[[ServiceContext], Sequence[Subscription]]
+
+
+@dataclass(frozen=True)
+class ServiceDefinition:
+    title: str
+    routers: Sequence[APIRouter] = ()
+    models: Sequence[type[Base]] = ()
+    uses_outbox: bool = False
+    public: bool = True
+    subscriptions: SubscriptionFactory | None = None
+    on_startup: ContextHook | None = None
+
+
+def get_ctx(request: Request) -> ServiceContext:
+    return request.app.state.ctx
+
+
+async def get_session(request: Request) -> AsyncGenerator[AsyncSession]:
+    async with get_ctx(request).session() as session:
+        yield session
+
+
+Ctx = Annotated[ServiceContext, Depends(get_ctx)]
+DbSession = Annotated[AsyncSession, Depends(get_session)]
+
+
+def gateway_tags(name: str) -> list[str]:
+    """Tags Traefik's Consul Catalog provider uses to build the /api/<name>/* route."""
+    return [
+        "traefik.enable=true",
+        f"traefik.http.routers.{name}.rule=PathPrefix(`/api/{name}`)",
+        f"traefik.http.routers.{name}.entrypoints=web",
+        f"traefik.http.routers.{name}.middlewares={name}-strip",
+        f"traefik.http.middlewares.{name}-strip.stripprefix.prefixes=/api/{name}",
+    ]
+
+
+async def _register_with_retry(ctx: ServiceContext, tags: list[str], attempts: int = 30) -> None:
+    for attempt in range(1, attempts + 1):
+        try:
+            await ctx.consul.register(ctx.settings, tags)
+        except httpx.HTTPError as exc:
+            log.warning("Consul not ready (%d/%d): %s", attempt, attempts, exc)
+            await asyncio.sleep(2)
+        else:
+            return
+    raise RuntimeError("could not register in Consul")
+
+
+common = APIRouter(tags=["infrastructure"])
+
+
+@common.get("/health")
+async def health() -> dict[str, str]:
+    return {"status": "UP"}
+
+
+@common.get("/whoami")
+async def whoami(ctx: Ctx) -> dict[str, str]:
+    s = ctx.settings
+    return {
+        "service": s.service_name,
+        "instance": s.instance_id,
+        "address": f"{s.advertise_address}:{s.service_port}",
+    }
+
+
+class ChainHop(BaseModel):
+    service: str
+    instance: str
+    appended: str
+    called_next: str | None = None
+
+
+class ChainRequest(BaseModel):
+    message: str
+    route: list[str] = []
+
+
+class ChainResponse(BaseModel):
+    message: str
+    hops: list[ChainHop]
+
+
+@common.post("/chain")
+async def chain(body: ChainRequest, ctx: Ctx) -> ChainResponse:
+    """Each service appends its name and instance to the message and forwards it along ``route``."""
+    s = ctx.settings
+    appended = f" -> {s.service_name}[{s.instance_id}]"
+    message = body.message + appended
+    if not body.route:
+        return ChainResponse(
+            message=message,
+            hops=[ChainHop(service=s.service_name, instance=s.instance_id, appended=appended)],
+        )
+    nxt, *rest = body.route
+    try:
+        resp = await ctx.client(nxt).request(
+            "POST", "/chain", json={"message": message, "route": rest}
+        )
+    except ServiceUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    resp.raise_for_status()
+    downstream = ChainResponse.model_validate(resp.json())
+    hop = ChainHop(
+        service=s.service_name,
+        instance=s.instance_id,
+        appended=appended,
+        called_next=f"HTTP/1.1 POST {resp.request.url} (Consul: {nxt})",
+    )
+    return ChainResponse(message=downstream.message, hops=[hop, *downstream.hops])
+
+
+async def _start(ctx: ServiceContext, definition: ServiceDefinition) -> list[asyncio.Task[None]]:
+    """Start in order: database, broker, consumers/relay, then Consul registration.
+
+    The instance appears in Consul last, once it is ready to take traffic.
+    """
+    settings = ctx.settings
+    tasks: list[asyncio.Task[None]] = []
+    if settings.database_url:
+        ctx.engine = make_engine(settings.database_url)
+        ctx.sessionmaker = make_sessionmaker(ctx.engine)
+        models = [*definition.models, *([OutboxMessage] if definition.uses_outbox else [])]
+        await create_schema(ctx.engine, models)
+
+    await ctx.broker.connect()
+    if definition.on_startup:
+        await definition.on_startup(ctx)
+    if definition.uses_outbox and ctx.sessionmaker:
+        tasks.append(asyncio.create_task(run_outbox_relay(ctx.sessionmaker, ctx.broker)))
+    for sub in definition.subscriptions(ctx) if definition.subscriptions else ():
+        await ctx.broker.subscribe(sub)
+
+    tags = gateway_tags(settings.service_name) if definition.public else []
+    await _register_with_retry(ctx, tags)
+    return tasks
+
+
+async def _stop(ctx: ServiceContext, tasks: list[asyncio.Task[None]]) -> None:
+    """Leave Consul first so the gateway and clients stop sending traffic."""
+    with contextlib.suppress(httpx.HTTPError):
+        await ctx.consul.deregister(ctx.settings.consul_service_id)
+    for task in tasks:
+        task.cancel()
+    await ctx.broker.close()
+    if ctx.engine:
+        await ctx.engine.dispose()
+    await ctx.http.aclose()
+
+
+def create_app(definition: ServiceDefinition) -> FastAPI:
+    settings = Settings.from_env()
+    logging.basicConfig(
+        level=logging.INFO,
+        format=f"%(asctime)s {settings.service_name}[{settings.instance_id}] "
+        "%(levelname)s %(name)s: %(message)s",
+    )
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
+        http = httpx.AsyncClient()
+        ctx = ServiceContext(
+            settings=settings,
+            http=http,
+            consul=ConsulClient(settings.consul_url, http),
+            broker=Broker(settings.rabbitmq_url, f"{settings.service_name}@{settings.instance_id}"),
+        )
+        app.state.ctx = ctx
+        tasks = await _start(ctx, definition)
+        try:
+            yield
+        finally:
+            await _stop(ctx, tasks)
+
+    app = FastAPI(
+        title=definition.title, lifespan=lifespan, root_path=f"/api/{settings.service_name}"
+    )
+
+    @app.middleware("http")
+    async def identify_instance(request: Request, call_next: RequestResponseEndpoint) -> Response:
+        response = await call_next(request)
+        response.headers["X-Service"] = settings.service_name
+        response.headers["X-Instance"] = settings.instance_id
+        return response
+
+    app.include_router(common)
+    for router in definition.routers:
+        app.include_router(router)
+    return app

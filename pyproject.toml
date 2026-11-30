@@ -7,7 +7,14 @@ authors = [
     { name = "Serhii", email = "kozlovsergiy2004@gmail.com" }
 ]
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "aio-pika>=10.2.3",
+    "asyncpg>=0.32.0",
+    "fastapi>=0.165.0",
+    "httpx>=0.29.0",
+    "sqlalchemy[asyncio]>=2.1.9",
+    "uvicorn>=0.55.0",
+]
 
 [project.scripts]
 calorie-tracker = "calorie_tracker:main"
