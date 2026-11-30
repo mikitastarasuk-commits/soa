@@ -114,6 +114,53 @@ services:
       consul: { condition: service_healthy }
       rabbitmq: { condition: service_healthy }
 
+  mcp:
+    build: { context: ., args: { SERVICE: ai } }
+    image: calorietrack/ai
+    command: ["python", "-m", "calorie_tracker.ai.mcp_server", "streamable-http"]
+    environment:
+      CALORIETRACK_GATEWAY: http://gateway
+      MCP_PORT: "8090"
+      MCP_CALLS_PER_MINUTE: "30"
+    ports:
+      - "8090:8090"
+    volumes: ["/etc/localtime:/etc/localtime:ro"]
+    healthcheck: { disable: true }
+    networks: [backend]
+    depends_on: [gateway]
+    restart: unless-stopped
+
+  diary-agent:
+    image: calorietrack/ai
+    command: ["python", "-m", "calorie_tracker.ai.a2a_agents", "diary"]
+    env_file: [{ path: .env, required: false }]
+    environment:
+      CALORIETRACK_GATEWAY: http://gateway
+      A2A_PORT: "9101"
+    ports:
+      - "9101:9101"
+    volumes: ["/etc/localtime:/etc/localtime:ro"]
+    healthcheck: { disable: true }
+    networks: [backend]
+    depends_on: [gateway, mcp]
+    restart: unless-stopped
+
+  analyst-agent:
+    image: calorietrack/ai
+    command: ["python", "-m", "calorie_tracker.ai.a2a_agents", "analyst"]
+    env_file: [{ path: .env, required: false }]
+    environment:
+      CALORIETRACK_GATEWAY: http://gateway
+      A2A_PORT: "9102"
+      DIARY_AGENT_URL: http://diary-agent:9101
+    ports:
+      - "9102:9102"
+    volumes: ["/etc/localtime:/etc/localtime:ro"]
+    healthcheck: { disable: true }
+    networks: [backend]
+    depends_on: [gateway, diary-agent]
+    restart: unless-stopped
+
 networks:
   backend:
 
