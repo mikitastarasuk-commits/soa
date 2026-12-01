@@ -57,6 +57,7 @@ from calorie_tracker.ai.guardrails import TokenBudget, screen_user_input
 log = logging.getLogger(__name__)
 
 DIARY_TOOLS = ("search_products", "create_product", "add_food_entry", "check_entry_status")
+A2A_TIMEOUT = 180.0
 ANALYST_TOOLS = ("get_diary", "get_daily_target", "get_stats", "search_products")
 
 type AssistantFactory = Callable[[CalorieTrackApi, str], NutritionAssistant]
@@ -145,29 +146,24 @@ def analyst_card(port: int) -> AgentCard:
 
 async def send_to_agent(base_url: str, text: str, user_id: str) -> str:
     """Send one A2A message and return the agent's final answer text."""
-    async with httpx.AsyncClient(timeout=180) as http:
+    async with httpx.AsyncClient(timeout=A2A_TIMEOUT) as http:
         card = await A2ACardResolver(httpx_client=http, base_url=base_url).get_agent_card()
-    for interface in card.supported_interfaces:
-        interface.url = base_url
-    client = await create_client(agent=card, client_config=ClientConfig(streaming=False))
-    message = new_text_message(text, role=Role.ROLE_USER)
-    message.metadata.update({"user_id": user_id})
-    answer, status = "", ""
-    try:
+        for interface in card.supported_interfaces:
+            interface.url = base_url
+        config = ClientConfig(streaming=False, httpx_client=http)
+        client = await create_client(agent=card, client_config=config)
+        message = new_text_message(text, role=Role.ROLE_USER)
+        message.metadata.update({"user_id": user_id})
+        answer, status = "", ""
         async for chunk in client.send_message(SendMessageRequest(message=message)):
             if chunk.HasField("task"):
                 task = chunk.task
                 answers = [get_artifact_text(a) for a in task.artifacts if a.name == "answer"]
                 answer = answers[-1] if answers else answer
-                status = (
-                    get_message_text(task.status.message)
-                    if task.status.HasField("message")
-                    else status
-                )
+                if task.status.HasField("message"):
+                    status = get_message_text(task.status.message)
             elif chunk.HasField("message"):
                 answer = get_message_text(chunk.message)
-    finally:
-        await client.close()
     return answer or status
 
 

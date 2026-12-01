@@ -43,7 +43,15 @@ from calorie_tracker.ai.guardrails import (
 
 log = logging.getLogger(__name__)
 
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+MODELS = os.environ.get(
+    "GEMINI_MODELS",
+    "gemini-3.1-flash-lite,gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3.8-flash",
+).split(",")
+MODEL = MODELS[0]
+RETRY = types.HttpRetryOptions(
+    attempts=3, initial_delay=2, max_delay=10, http_status_codes=[500, 503]
+)
+OVERLOADED = {429, 500, 503}
 MAX_TOKENS_PER_TURN = 2048
 
 type Confirm = Callable[[str], Awaitable[bool]]
@@ -287,15 +295,32 @@ class NutritionAssistant:
             temperature=0.2,
         )
         self._client = client
+        self.model = MODEL
 
     @property
     def client(self) -> genai.Client:
         if self._client is None:
-            self._client = genai.Client()
+            self._client = genai.Client(http_options=types.HttpOptions(retry_options=RETRY))
         return self._client
 
+    async def _generate(self, contents: list[types.Content]) -> types.GenerateContentResponse:
+        """Call the current model; on overload or exhausted quota move down the model chain."""
+        while True:
+            try:
+                return await self.client.aio.models.generate_content(
+                    model=self.model, contents=contents, config=self.config
+                )
+            except errors.APIError as exc:
+                position = MODELS.index(self.model) if self.model in MODELS else len(MODELS)
+                if exc.code not in OVERLOADED or position + 1 >= len(MODELS):
+                    raise
+                log.warning(
+                    "%s answered %s, switching to %s", self.model, exc.code, MODELS[position + 1]
+                )
+                self.model = MODELS[position + 1]
+
     async def _check_prompt_size(self, prompt: str) -> None:
-        counted = await self.client.aio.models.count_tokens(model=MODEL, contents=prompt)
+        counted = await self.client.aio.models.count_tokens(model=self.model, contents=prompt)
         if (counted.total_tokens or 0) > self.ctx.budget.max_input_tokens // 4:
             raise BudgetExceededError(f"prompt alone is {counted.total_tokens} tokens")
 
@@ -328,9 +353,7 @@ class NutritionAssistant:
         try:
             while True:
                 budget.ensure_turn_available()
-                response = await self.client.aio.models.generate_content(
-                    model=MODEL, contents=contents, config=self.config
-                )
+                response = await self._generate(contents)
                 usage = response.usage_metadata
                 budget.charge(
                     usage.prompt_token_count or 0 if usage else 0,
@@ -383,7 +406,7 @@ async def _main() -> None:
         status = "ok " if call.ok else "ERR"
         arguments = json.dumps(call.arguments, ensure_ascii=False)
         print(f"  [{status}] {call.name}({arguments}) -> {call.summary}")
-    print(f"\nusage: {result.usage}")
+    print(f"\nmodel: {assistant.model}, usage: {result.usage}")
     if result.stopped_by:
         print(f"stopped by: {result.stopped_by}")
     print(f"\n{result.answer}")
