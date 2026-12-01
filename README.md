@@ -39,6 +39,20 @@ Swagger кожного сервісу: `http://localhost:8088/api/<service>/docs
 Журнал саги: `GET /api/diary/diary/sagas/{saga_id}`. Демо всіх сценаріїв: `./scripts/demo_saga.sh`.
 Схема БД змінилась відносно ЛР2, тому перед першим запуском: `docker compose down -v`.
 
+## ЛР4: Function calling, MCP, A2A (Gemini)
+
+Потрібен ключ Gemini в `.env` (файл у `.gitignore`): `GEMINI_API_KEY=...`, потім `docker compose up -d`.
+
+| Що | Як запустити |
+|---|---|
+| Асистент з function calling і guardrails | `uv run python -m calorie_tracker.ai.assistant --user u1 "Що я сьогодні їв?"` |
+| MCP-сервер (stdio / Streamable HTTP) | `uv run python -m calorie_tracker.ai.mcp_server` або `http://localhost:8090/mcp` |
+| Перевірка MCP офіційним клієнтом | `uv run python scripts/mcp_check.py http://localhost:8090/mcp` |
+| A2A-агенти: Diary Agent (producer) / Nutrition Analyst (consumer) | `http://localhost:9101`, `http://localhost:9102` (`/.well-known/agent-card.json`) |
+| Повне демо | `./scripts/demo_ai.sh` |
+
+Моделі перебираються ланцюжком `GEMINI_MODELS` (за замовчуванням з `gemini-3.1-flash-lite`): при 503/429 асистент переходить до наступної моделі.
+
 ## Розробка
 
 ```bash
