@@ -16,6 +16,8 @@
 | `diary` ×2 | Food Diary (core): щоденник, ліміт | `/api/diary/...` |
 | `analytics` | read model (CQRS) зі статистикою | `/api/analytics/...` |
 | `notification` | консьюмер подій, «push» у лог | без публічного API |
+| `keycloak` | OAuth 2.0 / OIDC authorization server (реалми `calorietrack`, `partner`) | http://localhost:8180 (`admin` / `admin`) |
+| `web` | SPA для входу (Authorization Code + PKCE) і викликів API з браузера | http://localhost:3000 |
 
 ## Запуск
 
@@ -52,6 +54,30 @@ Swagger кожного сервісу: `http://localhost:8088/api/<service>/docs
 | Повне демо | `./scripts/demo_ai.sh` |
 
 Моделі перебираються ланцюжком `GEMINI_MODELS` (за замовчуванням з `gemini-3.1-flash-lite`): при 503/429 асистент переходить до наступної моделі.
+
+## ЛР5: Безпека сервісних API
+
+| Вимога | Реалізація |
+|---|---|
+| CORS для cad.kpi.ua | `CORSMiddleware` FastAPI (`CORS_ALLOWED_ORIGINS`), Traefik заголовки не змінює |
+| Auth server + сторонній IdP | Keycloak 26, реалм `calorietrack`; кнопка «Login with Partner SSO» — OIDC-брокер до реалму `partner` |
+| Authorization Code grant | клієнт `calorietrack-web` (public, PKCE S256): SPA на :3000, Swagger UI «Authorize», `scripts/oauth_login.py` |
+| JWT на ендпоінтах | кожен сервіс перевіряє RS256-підпис (JWKS), `iss`, `aud=calorietrack-api`, `exp` (`shared/auth.py`) |
+| Окремі OAuth scopes | `catalog:read/write`, `diary:read/write`, `goals:read/write`, `analytics:read`; запис — опційні scopes |
+| Багаторівнева авторизація | scope → роль (`catalog-admin` для змін каталогу) → власник даних (`sub` = `user_id`) |
+| Сервіси й AI-агенти | Client Credentials (`calorietrack-agents`, роль `trusted-service`); token relay diary → catalog |
+| Rate limiting | Traefik `ratelimit` 20 req/s, burst 40 на кожен сервіс |
+
+Тестові користувачі: `alice`/`alice` (user), `admin`/`admin` (catalog-admin), `bob`/`bob` у реалмі `partner`.
+
+```bash
+docker compose down -v && docker compose up -d --build
+./scripts/demo_security.sh                                    # усі сценарії ЛР5
+uv run python scripts/oauth_login.py alice alice --show flow  # Authorization Code + PKCE без браузера
+```
+
+Скрипти ЛР2–ЛР4 беруть токен через `scripts/agent_token.sh`. Для асистента з хоста:
+`OIDC_TOKEN_URL=http://localhost:8180/realms/calorietrack/protocol/openid-connect/token OIDC_CLIENT_ID=calorietrack-agents OIDC_CLIENT_SECRET=agents-secret`.
 
 ## Розробка
 
