@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CalorieTrack Login</title>
+<style>
+  :root { --bg: #f6f7f9; --card: #fff; --text: #1d2330; --muted: #5d6675; --accent: #0b63ce; --ok: #1a7f37; --bad: #c62828; --border: #d9dde3; }
+  body { margin: 0; font: 15px/1.5 system-ui, sans-serif; background: var(--bg); color: var(--text); }
+  main { max-width: 860px; margin: 0 auto; padding: 24px 16px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .muted { color: var(--muted); }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px; padding: 16px; margin-top: 16px; }
+  button { font: inherit; padding: 8px 14px; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: #fff; cursor: pointer; margin: 4px 6px 4px 0; }
+  button.secondary { background: #fff; color: var(--accent); }
+  label { margin-right: 12px; white-space: nowrap; }
+  pre { background: #0f1720; color: #d6e2f0; padding: 12px; border-radius: 6px; white-space: pre-wrap; word-break: break-word; font-size: 13px; margin: 8px 0 0; }
+  .ok { color: var(--ok); font-weight: 600; }
+  .bad { color: var(--bad); font-weight: 600; }
+</style>
+</head>
+<body>
+<main>
+  <h1>CalorieTrack</h1>
+  <div class="muted">OAuth 2.0 Authorization Code + PKCE (Keycloak, клієнт calorietrack-web) і виклики API через gateway з CORS</div>
+
+  <div class="card" id="login">
+    <div>Scopes:
+      <label><input type="checkbox" value="diary:write"> diary:write</label>
+      <label><input type="checkbox" value="goals:write"> goals:write</label>
+      <label><input type="checkbox" value="catalog:write"> catalog:write</label>
+    </div>
+    <button id="sign-in">Увійти</button>
+    <button id="sign-in-partner" class="secondary">Login with Partner SSO</button>
+  </div>
+
+  <div class="card" id="session" hidden>
+    <div>Користувач: <b id="who"></b> <button id="sign-out" class="secondary">Вийти</button></div>
+    <pre id="claims"></pre>
+  </div>
+
+  <div class="card" id="calls" hidden>
+    <button data-call="me">GET /api/diary/auth/me</button>
+    <button data-call="diary">GET /api/diary/diary/{sub}/{today}</button>
+    <button data-call="foreign">GET чужий щоденник</button>
+    <button data-call="goal">PUT /api/goals/goals/{sub}</button>
+    <button data-call="anon">GET без токена</button>
+    <pre id="result">Результат запиту з'явиться тут</pre>
+  </div>
+</main>
+<script>
+const KEYCLOAK = "http://localhost:8180/realms/calorietrack/protocol/openid-connect";
+const GATEWAY = "http://localhost:8088";
+const CLIENT_ID = "calorietrack-web";
+const REDIRECT_URI = location.origin + location.pathname;
+
+const b64url = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const randomString = () => b64url(crypto.getRandomValues(new Uint8Array(32)));
+const claimsOf = jwt => JSON.parse(atob(jwt.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
+
+async function signIn(idpHint) {
+  const verifier = randomString();
+  const state = randomString();
+  const challenge = b64url(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
+  sessionStorage.setItem("pkce", JSON.stringify({ verifier, state }));
+  const extra = [...document.querySelectorAll("#login input:checked")].map(i => i.value);
+  const params = new URLSearchParams({
+    client_id: CLIENT_ID, redirect_uri: REDIRECT_URI, response_type: "code",
+    scope: ["openid", ...extra].join(" "), state, code_challenge: challenge, code_challenge_method: "S256",
+  });
+  if (idpHint) params.set("kc_idp_hint", idpHint);
+  location.assign(`${KEYCLOAK}/auth?${params}`);
+}
+
+async function finishSignIn() {
+  const query = new URLSearchParams(location.search);
+  if (!query.has("code")) return;
+  history.replaceState(null, "", REDIRECT_URI);
+  const saved = JSON.parse(sessionStorage.getItem("pkce") || "{}");
+  sessionStorage.removeItem("pkce");
+  if (query.get("state") !== saved.state) throw new Error("state mismatch");
+  const resp = await fetch(`${KEYCLOAK}/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "authorization_code", client_id: CLIENT_ID, code: query.get("code"),
+      redirect_uri: REDIRECT_URI, code_verifier: saved.verifier,
+    }),
+  });
+  if (!resp.ok) throw new Error(await resp.text());
+  sessionStorage.setItem("access_token", (await resp.json()).access_token);
+}
+
+function render() {
+  const token = sessionStorage.getItem("access_token");
+  document.getElementById("login").hidden = !!token;
+  document.getElementById("session").hidden = !token;
+  document.getElementById("calls").hidden = !token;
+  if (!token) return;
+  const c = claimsOf(token);
+  document.getElementById("who").textContent = `${c.preferred_username}${c.identity_provider ? " (через " + c.identity_provider + ")" : ""}`;
+  document.getElementById("claims").textContent = JSON.stringify({
+    iss: c.iss, aud: c.aud, sub: c.sub, azp: c.azp, scope: c.scope, roles: c.realm_access?.roles,
+    exp: new Date(c.exp * 1000).toLocaleTimeString(),
+  }, null, 2);
+}
+
+async function call(kind) {
+  const token = sessionStorage.getItem("access_token");
+  const sub = claimsOf(token).sub;
+  const today = new Date().toISOString().slice(0, 10);
+  const goal = { sex: "FEMALE", age: 25, height_cm: 168, weight_kg: 60, activity_level: 1.4, goal_type: "MAINTAIN", rate_kg_per_week: 0 };
+  const requests = {
+    me: ["GET", "/api/diary/auth/me"],
+    diary: ["GET", `/api/diary/diary/${sub}/${today}`],
+    foreign: ["GET", `/api/diary/diary/someone-else/${today}`],
+    goal: ["PUT", `/api/goals/goals/${sub}`, goal],
+    anon: ["GET", `/api/catalog/products?q=a`, null, true],
+  };
+  const [method, path, body, anonymous] = requests[kind];
+  const headers = {};
+  if (!anonymous) headers.Authorization = `Bearer ${token}`;
+  if (body) headers["Content-Type"] = "application/json";
+  const out = document.getElementById("result");
+  try {
+    const resp = await fetch(GATEWAY + path, { method, headers, body: body ? JSON.stringify(body) : undefined });
+    const text = await resp.text();
+    const cls = resp.ok ? "ok" : "bad";
+    out.innerHTML = "";
+    const line = document.createElement("span");
+    line.className = cls;
+    line.textContent = `${method} ${path} -> HTTP ${resp.status} (served by ${resp.headers.get("X-Instance") || "?"})`;
+    out.append(line, "\n", resp.headers.get("WWW-Authenticate") ? `WWW-Authenticate: ${resp.headers.get("WWW-Authenticate")}\n` : "", text.slice(0, 1500));
+  } catch (err) {
+    out.textContent = `${method} ${path} -> blocked by the browser: ${err}`;
+  }
+}
+
+document.getElementById("sign-in").onclick = () => signIn();
+document.getElementById("sign-in-partner").onclick = () => signIn("partner-sso");
+document.getElementById("sign-out").onclick = () => { sessionStorage.clear(); render(); };
+document.querySelectorAll("[data-call]").forEach(b => b.onclick = () => call(b.dataset.call));
+finishSignIn().catch(err => alert(err)).finally(render);
+</script>
+</body>
+</html>

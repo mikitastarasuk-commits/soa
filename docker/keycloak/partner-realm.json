@@ -1,0 +1,37 @@
+{
+  "realm": "partner",
+  "enabled": true,
+  "displayName": "Partner Identity Provider",
+  "sslRequired": "none",
+  "clients": [
+    {
+      "clientId": "calorietrack-broker",
+      "enabled": true,
+      "publicClient": false,
+      "secret": "broker-secret",
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "redirectUris": [
+        "http://localhost:8180/realms/calorietrack/broker/partner-sso/endpoint"
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "bob",
+      "enabled": true,
+      "email": "bob@calorietrack.local",
+      "emailVerified": true,
+      "firstName": "Bob",
+      "lastName": "Partner",
+      "realmRoles": [],
+      "credentials": [
+        {
+          "type": "password",
+          "value": "bob",
+          "temporary": false
+        }
+      ]
+    }
+  ]
+}

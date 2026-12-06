@@ -4,10 +4,19 @@ x-app: &app
   environment: &app-env
     CONSUL_URL: http://consul:8500
     RABBITMQ_URL: amqp://calorie:calorie@rabbitmq:5672/
+    OIDC_ISSUER: http://localhost:8180/realms/calorietrack
+    OIDC_JWKS_URL: http://keycloak:8080/realms/calorietrack/protocol/openid-connect/certs
+    OIDC_AUDIENCE: calorietrack-api
+    CORS_ALLOWED_ORIGINS: https://cad.kpi.ua,http://cad.kpi.ua,http://localhost:3000
   depends_on: &app-deps
     consul: { condition: service_healthy }
     rabbitmq: { condition: service_healthy }
     postgres: { condition: service_healthy }
+
+x-agent-auth: &agent-auth
+  OIDC_TOKEN_URL: http://keycloak:8080/realms/calorietrack/protocol/openid-connect/token
+  OIDC_CLIENT_ID: calorietrack-agents
+  OIDC_CLIENT_SECRET: agents-secret
 
 services:
   gateway:
@@ -69,6 +78,37 @@ services:
       retries: 20
     restart: unless-stopped
 
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.4
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      KC_HOSTNAME: http://localhost:8180
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_HTTP_ENABLED: "true"
+      KC_HEALTH_ENABLED: "true"
+    volumes:
+      - ./docker/keycloak:/opt/keycloak/data/import:ro
+    ports:
+      - "8180:8080"
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/localhost/9000 && printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  web:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./docker/web:/usr/share/nginx/html:ro
+    ports:
+      - "3000:80"
+    networks: [backend]
+    restart: unless-stopped
+
   catalog:
     <<: *app
     build: { context: ., args: { SERVICE: catalog } }
@@ -119,6 +159,7 @@ services:
     image: calorietrack/ai
     command: ["python", "-m", "calorie_tracker.ai.mcp_server", "streamable-http"]
     environment:
+      <<: *agent-auth
       CALORIETRACK_GATEWAY: http://gateway
       MCP_PORT: "8090"
       MCP_CALLS_PER_MINUTE: "30"
@@ -127,7 +168,9 @@ services:
     volumes: ["/etc/localtime:/etc/localtime:ro"]
     healthcheck: { disable: true }
     networks: [backend]
-    depends_on: [gateway]
+    depends_on:
+      gateway: { condition: service_started }
+      keycloak: { condition: service_healthy }
     restart: unless-stopped
 
   diary-agent:
@@ -135,6 +178,7 @@ services:
     command: ["python", "-m", "calorie_tracker.ai.a2a_agents", "diary"]
     env_file: [{ path: .env, required: false }]
     environment:
+      <<: *agent-auth
       CALORIETRACK_GATEWAY: http://gateway
       A2A_PORT: "9101"
     ports:
@@ -150,6 +194,7 @@ services:
     command: ["python", "-m", "calorie_tracker.ai.a2a_agents", "analyst"]
     env_file: [{ path: .env, required: false }]
     environment:
+      <<: *agent-auth
       CALORIETRACK_GATEWAY: http://gateway
       A2A_PORT: "9102"
       DIARY_AGENT_URL: http://diary-agent:9101

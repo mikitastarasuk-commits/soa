@@ -2,6 +2,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+TOKEN=$(./scripts/agent_token.sh)
+curl() { command curl -H "Authorization: Bearer $TOKEN" "$@"; }
+export OIDC_TOKEN_URL=${OIDC_TOKEN_URL:-http://localhost:8180/realms/calorietrack/protocol/openid-connect/token}
+export OIDC_CLIENT_ID=${OIDC_CLIENT_ID:-calorietrack-agents}
+export OIDC_CLIENT_SECRET=${OIDC_CLIENT_SECRET:-agents-secret}
+
 if [ -f .env ]; then set -a; . ./.env; set +a; fi
 : "${GEMINI_API_KEY:?put GEMINI_API_KEY into .env}"
 

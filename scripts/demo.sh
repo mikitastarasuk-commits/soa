@@ -2,6 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+TOKEN=$(./scripts/agent_token.sh)
+curl() { command curl -H "Authorization: Bearer $TOKEN" "$@"; }
+
 GW=${GW:-http://localhost:8088}
 CONSUL=${CONSUL:-http://localhost:8500}
 USER_ID=${USER_ID:-demo-$(date +%s)}
