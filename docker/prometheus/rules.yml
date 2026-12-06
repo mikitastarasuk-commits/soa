@@ -1,0 +1,78 @@
+groups:
+  - name: calorietrack-availability
+    rules:
+      - alert: ServiceInstanceDown
+        expr: up{job="services"} == 0
+        for: 15s
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.service }} instance {{ $labels.instance }} is down"
+          description: "Prometheus cannot scrape {{ $labels.instance }} ({{ $labels.service }}) for more than 15s; Consul still lists it."
+
+      - alert: GatewayDown
+        expr: up{job="gateway"} == 0
+        for: 15s
+        labels: { severity: critical, service: gateway }
+        annotations:
+          summary: "API gateway (Traefik) is down"
+          description: "The coordinator does not answer, all public routes are unavailable."
+
+  - name: calorietrack-latency
+    rules:
+      - record: service:http_request_duration_seconds:p99
+        expr: histogram_quantile(0.99, sum by (service, le) (rate(calorietrack_http_request_duration_seconds_bucket[1m])))
+
+      - record: gateway:request_duration_seconds:p99
+        expr: histogram_quantile(0.99, sum by (le) (rate(traefik_entrypoint_request_duration_seconds_bucket{entrypoint="web"}[1m])))
+
+      - alert: HighLatencyP99
+        expr: service:http_request_duration_seconds:p99 > 0.5
+        for: 30s
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.service }} p99 latency is {{ $value | humanizeDuration }}"
+          description: "p99 of {{ $labels.service }} has been above the 500ms threshold for 30s."
+
+      - alert: GatewayHighLatencyP99
+        expr: gateway:request_duration_seconds:p99 > 1
+        for: 30s
+        labels: { severity: warning, service: gateway }
+        annotations:
+          summary: "Gateway p99 latency is {{ $value | humanizeDuration }}"
+          description: "p99 at the coordinator (Traefik entrypoint web) has been above 1s for 30s."
+
+      - alert: HighErrorRate
+        expr: |
+          sum by (service) (rate(calorietrack_http_requests_total{status=~"5.."}[1m]))
+            / sum by (service) (rate(calorietrack_http_requests_total[1m])) > 0.05
+        for: 30s
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.service }} returns {{ $value | humanizePercentage }} of 5xx"
+          description: "More than 5% of requests to {{ $labels.service }} fail with a server error."
+
+  - name: calorietrack-replication
+    rules:
+      - alert: ReplicationLagHigh
+        expr: histogram_quantile(0.95, sum by (service, queue, le) (rate(calorietrack_event_lag_seconds_bucket[1m]))) > 5
+        for: 10s
+        labels: { severity: warning }
+        annotations:
+          summary: "Replication lag of {{ $labels.queue }} is {{ $value | humanizeDuration }}"
+          description: "Events reach the {{ $labels.service }} read model more than 5s after they occurred (p95)."
+
+      - alert: QueueBacklog
+        expr: rabbitmq_detailed_queue_messages_ready{queue!~".*\\.dlq"} > 20
+        for: 20s
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} messages wait in queue {{ $labels.queue }}"
+          description: "The consumer of {{ $labels.queue }} does not keep up; its read model is falling behind."
+
+      - alert: OutboxBacklog
+        expr: max by (service) (calorietrack_outbox_oldest_pending_age_seconds) > 10
+        for: 15s
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.service }} outbox has events older than {{ $value | humanizeDuration }}"
+          description: "The outbox relay of {{ $labels.service }} cannot publish to RabbitMQ."

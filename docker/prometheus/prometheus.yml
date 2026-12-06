@@ -1,0 +1,43 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+rule_files:
+  - /etc/prometheus/rules.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  - job_name: services
+    consul_sd_configs:
+      - server: consul:8500
+        services: [catalog, diary, goals, analytics, notification]
+    relabel_configs:
+      - source_labels: [__meta_consul_service]
+        target_label: service
+      - source_labels: [__meta_consul_service_metadata_instance]
+        target_label: instance
+      - source_labels: [__meta_consul_service_address]
+        replacement: "$1:9100"
+        target_label: __address__
+
+  - job_name: gateway
+    static_configs:
+      - targets: ["gateway:8080"]
+        labels: { service: gateway, instance: traefik }
+
+  - job_name: rabbitmq
+    metrics_path: /metrics/detailed
+    params:
+      family: [queue_coarse_metrics]
+    static_configs:
+      - targets: ["rabbitmq:15692"]
+        labels: { service: rabbitmq }
+
+  - job_name: keycloak
+    static_configs:
+      - targets: ["keycloak:9000"]
+        labels: { service: keycloak }

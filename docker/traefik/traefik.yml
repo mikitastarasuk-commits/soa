@@ -13,7 +13,23 @@ providers:
     endpoint:
       address: consul:8500
 
+metrics:
+  prometheus:
+    addEntryPointsLabels: true
+    addRoutersLabels: true
+    addServicesLabels: true
+    buckets: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1, 2, 3, 5, 10]
+
+tracing:
+  serviceName: gateway
+  sampleRate: 1.0
+  otlp:
+    http:
+      endpoint: http://jaeger:4318/v1/traces
+
 log:
   level: INFO
+  format: json
 
-accessLog: {}
+accessLog:
+  format: json
