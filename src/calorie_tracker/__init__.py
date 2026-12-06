@@ -16,5 +16,6 @@ def main() -> None:
         f"calorie_tracker.{settings.service_name}.app:app",
         host="0.0.0.0",  # noqa: S104
         port=settings.service_port,
-        log_level="info",
+        log_config=None,
+        access_log=False,
     )

@@ -24,6 +24,8 @@ import jwt
 from fastapi import HTTPException, Request, Security, status
 from fastapi.security import OAuth2AuthorizationCodeBearer, SecurityScopes
 
+from calorie_tracker.shared.observability import AUTH_DENIED
+
 DEFAULT_ISSUER = "http://localhost:8180/realms/calorietrack"
 DEFAULT_AUDIENCE = "calorietrack-api"
 TRUSTED_SERVICE_ROLE = "trusted-service"
@@ -164,6 +166,7 @@ def _principal(claims: dict[str, Any], token: str) -> Principal:
 
 
 def _unauthorized(detail: str) -> HTTPException:
+    AUTH_DENIED.labels("invalid_token").inc()
     return HTTPException(
         status.HTTP_401_UNAUTHORIZED,
         detail,
@@ -172,6 +175,7 @@ def _unauthorized(detail: str) -> HTTPException:
 
 
 def _forbidden(detail: str, scopes: list[str] | None = None) -> HTTPException:
+    AUTH_DENIED.labels("insufficient_scope" if scopes else "forbidden").inc()
     challenge = 'Bearer error="insufficient_scope"'
     if scopes:
         challenge += f', scope="{" ".join(scopes)}"'
@@ -188,6 +192,7 @@ async def authenticate(
     if verifier is None:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "authentication is not configured")
     if not token:
+        AUTH_DENIED.labels("missing_token").inc()
         raise HTTPException(
             status.HTTP_401_UNAUTHORIZED,
             "bearer token required",

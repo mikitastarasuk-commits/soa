@@ -19,6 +19,7 @@ def _split(value: str) -> tuple[str, ...]:
 class Settings:
     service_name: str
     service_port: int = 8000
+    metrics_port: int = 9100
     instance_id: str = field(default_factory=socket.gethostname)
     advertise_address: str = field(default_factory=_container_ip)
     consul_url: str = "http://consul:8500"
@@ -35,6 +36,7 @@ class Settings:
         return cls(
             service_name=env["SERVICE_NAME"],
             service_port=int(env.get("SERVICE_PORT", "8000")),
+            metrics_port=int(env.get("METRICS_PORT", "9100")),
             instance_id=env.get("INSTANCE_ID") or socket.gethostname(),
             advertise_address=env.get("ADVERTISE_ADDRESS") or _container_ip(),
             consul_url=env.get("CONSUL_URL", "http://consul:8500"),

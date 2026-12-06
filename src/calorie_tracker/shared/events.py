@@ -30,3 +30,4 @@ class Event(BaseModel):
     occurred_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     producer: str
     payload: dict[str, Any]
+    trace_context: dict[str, str] = Field(default_factory=dict)

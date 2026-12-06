@@ -8,12 +8,15 @@
 * A message that fails processing is rejected without requeue and is routed by the
   ``calorietrack.dlx`` exchange to ``<queue>.dlq`` and to any other queue bound to
   that dead-letter key, such as a saga orchestrator waiting for failures.
+* Each consumed message continues the producer's trace (consumer span) and its
+  replication lag (now minus ``occurred_at``) goes to Prometheus.
 """
 
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 import aio_pika
 from aio_pika.abc import (
@@ -23,8 +26,10 @@ from aio_pika.abc import (
     AbstractRobustConnection,
 )
 from aio_pika.exceptions import AMQPConnectionError
+from opentelemetry.trace import SpanKind, StatusCode
 
 from calorie_tracker.shared.events import DEAD_LETTER_EXCHANGE, EXCHANGE, Event
+from calorie_tracker.shared.observability import EVENT_LAG, EVENTS_CONSUMED, message_span
 
 log = logging.getLogger(__name__)
 
@@ -123,15 +128,37 @@ class Broker:
         async def on_message(message: AbstractIncomingMessage) -> None:
             async with message.process(requeue=False):
                 event = Event.model_validate_json(message.body)
-                log.info(
-                    "consumed %s from %s (producer=%s, id=%s%s)",
-                    event.event_type,
-                    sub.queue,
-                    event.producer,
-                    event.event_id,
-                    f", dead-lettered: {reason}" if (reason := _death_reason(message)) else "",
-                )
-                await sub.handler(event)
+                lag = (datetime.now(UTC) - event.occurred_at).total_seconds()
+                attributes = {
+                    "messaging.system": "rabbitmq",
+                    "messaging.destination.name": sub.queue,
+                    "messaging.message.id": str(event.event_id),
+                    "calorietrack.producer": event.producer,
+                }
+                with message_span(
+                    f"consume {event.event_type}",
+                    event.trace_context,
+                    SpanKind.CONSUMER,
+                    attributes,
+                ) as span:
+                    log.info(
+                        "consumed %s from %s (producer=%s, id=%s, lag=%.3fs%s)",
+                        event.event_type,
+                        sub.queue,
+                        event.producer,
+                        event.event_id,
+                        lag,
+                        f", dead-lettered: {reason}" if (reason := _death_reason(message)) else "",
+                    )
+                    EVENT_LAG.labels(sub.queue, event.event_type).observe(max(lag, 0))
+                    try:
+                        await sub.handler(event)
+                    except Exception as exc:
+                        span.record_exception(exc)
+                        span.set_status(StatusCode.ERROR, str(exc))
+                        EVENTS_CONSUMED.labels(sub.queue, event.event_type, "failed").inc()
+                        raise
+                    EVENTS_CONSUMED.labels(sub.queue, event.event_type, "ok").inc()
 
         await queue.consume(on_message)
         log.info("consuming queue %s bound to %s", sub.queue, ", ".join(sub.routing_keys))

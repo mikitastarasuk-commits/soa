@@ -10,12 +10,16 @@ queue subscriptions) and ``create_app`` adds the infrastructure:
 * ``GET /auth/me`` shows the verified token of the caller;
 * ``X-Service`` / ``X-Instance`` headers on every response;
 * CORS for the origins in ``CORS_ALLOWED_ORIGINS`` (the department site cad.kpi.ua);
-* JWT verification against the Keycloak realm (see ``shared.auth``).
+* JWT verification against the Keycloak realm (see ``shared.auth``);
+* observability (see ``shared.observability``): RED metrics per route on
+  ``METRICS_PORT``, one structured JSON access log line per request, OpenTelemetry
+  spans for HTTP, SQL and messaging, and an ``X-Trace-Id`` response header.
 """
 
 import asyncio
 import contextlib
 import logging
+import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
 from typing import Annotated, Any
@@ -23,6 +27,8 @@ from typing import Annotated, Any
 import httpx
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response, Security
 from fastapi.middleware.cors import CORSMiddleware
+from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+from opentelemetry.instrumentation.sqlalchemy import SQLAlchemyInstrumentor
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from starlette.middleware.base import RequestResponseEndpoint
@@ -33,11 +39,22 @@ from calorie_tracker.shared.db import Base, create_schema, make_engine, make_ses
 from calorie_tracker.shared.discovery import ConsulClient, ServiceClient, ServiceUnavailableError
 from calorie_tracker.shared.inbox import InboxMessage
 from calorie_tracker.shared.messaging import Broker, Subscription
+from calorie_tracker.shared.observability import (
+    HTTP_IN_FLIGHT,
+    HTTP_LATENCY,
+    HTTP_REQUESTS,
+    configure_logging,
+    configure_tracing,
+    current_trace_id,
+    start_metrics_server,
+)
 from calorie_tracker.shared.outbox import OutboxMessage, run_outbox_relay
 
 log = logging.getLogger(__name__)
 
 RATE_LIMIT_AVERAGE = 20
+HTTP_SERVER_ERROR = 500
+UNOBSERVED_PATHS = frozenset({"/health"})
 RATE_LIMIT_BURST = 40
 
 
@@ -220,6 +237,7 @@ async def _start(ctx: ServiceContext, definition: ServiceDefinition) -> list[asy
     tasks: list[asyncio.Task[None]] = []
     if settings.database_url:
         ctx.engine = make_engine(settings.database_url)
+        SQLAlchemyInstrumentor().instrument(engine=ctx.engine.sync_engine)
         ctx.sessionmaker = make_sessionmaker(ctx.engine)
         models = [
             *definition.models,
@@ -256,11 +274,8 @@ async def _stop(ctx: ServiceContext, tasks: list[asyncio.Task[None]]) -> None:
 
 def create_app(definition: ServiceDefinition) -> FastAPI:
     settings = Settings.from_env()
-    logging.basicConfig(
-        level=logging.INFO,
-        format=f"%(asctime)s {settings.service_name}[{settings.instance_id}] "
-        "%(levelname)s %(name)s: %(message)s",
-    )
+    configure_logging(settings.service_name, settings.instance_id)
+    configure_tracing(settings.service_name, settings.instance_id)
 
     @contextlib.asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
@@ -272,6 +287,7 @@ def create_app(definition: ServiceDefinition) -> FastAPI:
             broker=Broker(settings.rabbitmq_url, f"{settings.service_name}@{settings.instance_id}"),
         )
         app.state.ctx = ctx
+        start_metrics_server(settings.metrics_port)
         if settings.oidc_issuer and settings.jwks_url:
             app.state.verifier = TokenVerifier(
                 settings.oidc_issuer, settings.oidc_audience, JwksCache(settings.jwks_url, http)
@@ -294,18 +310,58 @@ def create_app(definition: ServiceDefinition) -> FastAPI:
     )
     app.state.verifier = None
 
-    @app.middleware("http")
-    async def identify_instance(request: Request, call_next: RequestResponseEndpoint) -> Response:
-        response = await call_next(request)
-        response.headers["X-Service"] = settings.service_name
-        response.headers["X-Instance"] = settings.instance_id
-        return response
+    observe_requests(app, settings.service_name, settings.instance_id)
 
     install_cors(app, settings.cors_allowed_origins)
+    FastAPIInstrumentor.instrument_app(app, excluded_urls="/health")
     app.include_router(common)
     for router in definition.routers:
         app.include_router(router)
     return app
+
+
+def observe_requests(app: FastAPI, service: str, instance: str) -> None:
+    """RED metrics, a structured access log line and trace/instance headers per request."""
+
+    @app.middleware("http")
+    async def observe(request: Request, call_next: RequestResponseEndpoint) -> Response:
+        if request.url.path in UNOBSERVED_PATHS:
+            return await call_next(request)
+        started = time.perf_counter()
+        HTTP_IN_FLIGHT.inc()
+        status = 500
+        try:
+            response = await call_next(request)
+            status = response.status_code
+        finally:
+            HTTP_IN_FLIGHT.dec()
+            elapsed = time.perf_counter() - started
+            route = getattr(request.scope.get("route"), "path", "unmatched")
+            HTTP_REQUESTS.labels(request.method, route, str(status)).inc()
+            HTTP_LATENCY.labels(request.method, route).observe(elapsed)
+            log.log(
+                logging.WARNING if status >= HTTP_SERVER_ERROR else logging.INFO,
+                "%s %s %d %.1fms",
+                request.method,
+                request.url.path,
+                status,
+                elapsed * 1000,
+                extra={
+                    "fields": {
+                        "event": "http_request",
+                        "method": request.method,
+                        "path": request.url.path,
+                        "route": route,
+                        "status": status,
+                        "duration_ms": round(elapsed * 1000, 1),
+                    }
+                },
+            )
+        response.headers["X-Service"] = service
+        response.headers["X-Instance"] = instance
+        if trace_id := current_trace_id():
+            response.headers["X-Trace-Id"] = trace_id
+        return response
 
 
 def install_cors(app: FastAPI, origins: Sequence[str]) -> None:
@@ -319,7 +375,7 @@ def install_cors(app: FastAPI, origins: Sequence[str]) -> None:
         allow_origins=list(origins),
         allow_methods=["GET", "POST", "PUT", "DELETE"],
         allow_headers=["Authorization", "Content-Type"],
-        expose_headers=["X-Service", "X-Instance", "WWW-Authenticate"],
+        expose_headers=["X-Service", "X-Instance", "X-Trace-Id", "WWW-Authenticate"],
         allow_credentials=False,
         max_age=600,
     )

@@ -38,6 +38,7 @@ from calorie_tracker.diary.domain import (
 from calorie_tracker.diary.models import CalorieLimit, DailyDiary, DiaryEntry, Saga, SagaLogEntry
 from calorie_tracker.shared.db import utcnow
 from calorie_tracker.shared.events import Event, RoutingKey
+from calorie_tracker.shared.observability import KCAL_CONFIRMED, SAGA_DURATION, SAGAS
 from calorie_tracker.shared.outbox import add_event
 from calorie_tracker.shared.service import ServiceContext
 
@@ -148,6 +149,13 @@ async def complete(session: AsyncSession, ctx: ServiceContext, event: Event) -> 
     await _check_limit(session, ctx, entry)
     saga.status = SagaStatus.COMPLETED
     record(session, ctx, saga.id, SagaStep.COMPLETED)
+    _finished(saga, "completed")
+    KCAL_CONFIRMED.inc(entry.kcal)
+
+
+def _finished(saga: Saga, outcome: str) -> None:
+    SAGAS.labels(outcome).inc()
+    SAGA_DURATION.labels(outcome).observe((utcnow() - saga.created_at).total_seconds())
 
 
 async def _compensate(
@@ -171,6 +179,7 @@ async def _compensate(
     saga.status = SagaStatus.ABORTED
     saga.reason = reason
     record(session, ctx, saga.id, SagaStep.ABORTED)
+    _finished(saga, "aborted")
 
 
 async def compensate_rejected(session: AsyncSession, ctx: ServiceContext, event: Event) -> None:
