@@ -179,6 +179,7 @@ dependencies = [
     { name = "google-genai" },
     { name = "httpx" },
     { name = "mcp", extra = ["cli"] },
+    { name = "pyjwt", extra = ["crypto"] },
     { name = "sqlalchemy", extra = ["asyncio"] },
     { name = "uvicorn" },
 ]
@@ -199,6 +200,7 @@ requires-dist = [
     { name = "google-genai", specifier = ">=3.6.1" },
     { name = "httpx", specifier = ">=0.29.0" },
     { name = "mcp", extras = ["cli"], specifier = ">=2.3.0" },
+    { name = "pyjwt", extras = ["crypto"], specifier = ">=2.15.1" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.1.9" },
     { name = "uvicorn", specifier = ">=0.55.0" },
 ]

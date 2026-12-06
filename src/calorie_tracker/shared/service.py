@@ -5,8 +5,12 @@ queue subscriptions) and ``create_app`` adds the infrastructure:
 
 * ``GET /health`` for the Consul health check and Docker HEALTHCHECK;
 * ``GET /whoami`` shows which instance served the request (load-balancing demo);
-* ``POST /chain`` runs a synchronous chain of calls between services;
-* ``X-Service`` / ``X-Instance`` headers on every response.
+* ``POST /chain`` runs a synchronous chain of calls between services and relays
+  the caller's access token to every hop;
+* ``GET /auth/me`` shows the verified token of the caller;
+* ``X-Service`` / ``X-Instance`` headers on every response;
+* CORS for the origins in ``CORS_ALLOWED_ORIGINS`` (the department site cad.kpi.ua);
+* JWT verification against the Keycloak realm (see ``shared.auth``).
 """
 
 import asyncio
@@ -17,11 +21,13 @@ from dataclasses import dataclass, field
 from typing import Annotated, Any
 
 import httpx
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response, Security
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from starlette.middleware.base import RequestResponseEndpoint
 
+from calorie_tracker.shared.auth import JwksCache, Principal, TokenVerifier, authenticate
 from calorie_tracker.shared.config import Settings
 from calorie_tracker.shared.db import Base, create_schema, make_engine, make_sessionmaker
 from calorie_tracker.shared.discovery import ConsulClient, ServiceClient, ServiceUnavailableError
@@ -30,6 +36,9 @@ from calorie_tracker.shared.messaging import Broker, Subscription
 from calorie_tracker.shared.outbox import OutboxMessage, run_outbox_relay
 
 log = logging.getLogger(__name__)
+
+RATE_LIMIT_AVERAGE = 20
+RATE_LIMIT_BURST = 40
 
 
 @dataclass
@@ -87,6 +96,7 @@ async def get_session(request: Request) -> AsyncGenerator[AsyncSession]:
 
 Ctx = Annotated[ServiceContext, Depends(get_ctx)]
 DbSession = Annotated[AsyncSession, Depends(get_session)]
+Authenticated = Annotated[Principal, Security(authenticate)]
 
 
 def gateway_tags(name: str) -> list[str]:
@@ -95,8 +105,11 @@ def gateway_tags(name: str) -> list[str]:
         "traefik.enable=true",
         f"traefik.http.routers.{name}.rule=PathPrefix(`/api/{name}`)",
         f"traefik.http.routers.{name}.entrypoints=web",
-        f"traefik.http.routers.{name}.middlewares={name}-strip",
+        f"traefik.http.routers.{name}.middlewares={name}-ratelimit,{name}-strip",
         f"traefik.http.middlewares.{name}-strip.stripprefix.prefixes=/api/{name}",
+        f"traefik.http.middlewares.{name}-ratelimit.ratelimit.average={RATE_LIMIT_AVERAGE}",
+        f"traefik.http.middlewares.{name}-ratelimit.ratelimit.burst={RATE_LIMIT_BURST}",
+        f"traefik.http.middlewares.{name}-ratelimit.ratelimit.period=1s",
     ]
 
 
@@ -130,6 +143,25 @@ async def whoami(ctx: Ctx) -> dict[str, str]:
     }
 
 
+class MeOut(BaseModel):
+    subject: str
+    username: str
+    client_id: str
+    scopes: list[str]
+    roles: list[str]
+
+
+@common.get("/auth/me")
+async def me(principal: Authenticated) -> MeOut:
+    return MeOut(
+        subject=principal.subject,
+        username=principal.username,
+        client_id=principal.client_id,
+        scopes=sorted(principal.scopes),
+        roles=sorted(principal.roles),
+    )
+
+
 class ChainHop(BaseModel):
     service: str
     instance: str
@@ -148,7 +180,7 @@ class ChainResponse(BaseModel):
 
 
 @common.post("/chain")
-async def chain(body: ChainRequest, ctx: Ctx) -> ChainResponse:
+async def chain(body: ChainRequest, ctx: Ctx, principal: Authenticated) -> ChainResponse:
     """Each service appends its name and instance to the message and forwards it along ``route``."""
     s = ctx.settings
     appended = f" -> {s.service_name}[{s.instance_id}]"
@@ -161,7 +193,10 @@ async def chain(body: ChainRequest, ctx: Ctx) -> ChainResponse:
     nxt, *rest = body.route
     try:
         resp = await ctx.client(nxt).request(
-            "POST", "/chain", json={"message": message, "route": rest}
+            "POST",
+            "/chain",
+            json={"message": message, "route": rest},
+            headers=principal.authorization_header(),
         )
     except ServiceUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -237,6 +272,10 @@ def create_app(definition: ServiceDefinition) -> FastAPI:
             broker=Broker(settings.rabbitmq_url, f"{settings.service_name}@{settings.instance_id}"),
         )
         app.state.ctx = ctx
+        if settings.oidc_issuer and settings.jwks_url:
+            app.state.verifier = TokenVerifier(
+                settings.oidc_issuer, settings.oidc_audience, JwksCache(settings.jwks_url, http)
+            )
         tasks = await _start(ctx, definition)
         try:
             yield
@@ -244,8 +283,16 @@ def create_app(definition: ServiceDefinition) -> FastAPI:
             await _stop(ctx, tasks)
 
     app = FastAPI(
-        title=definition.title, lifespan=lifespan, root_path=f"/api/{settings.service_name}"
+        title=definition.title,
+        lifespan=lifespan,
+        root_path=f"/api/{settings.service_name}",
+        swagger_ui_init_oauth={
+            "clientId": "calorietrack-web",
+            "usePkceWithAuthorizationCodeGrant": True,
+            "scopes": "openid",
+        },
     )
+    app.state.verifier = None
 
     @app.middleware("http")
     async def identify_instance(request: Request, call_next: RequestResponseEndpoint) -> Response:
@@ -254,7 +301,25 @@ def create_app(definition: ServiceDefinition) -> FastAPI:
         response.headers["X-Instance"] = settings.instance_id
         return response
 
+    install_cors(app, settings.cors_allowed_origins)
     app.include_router(common)
     for router in definition.routers:
         app.include_router(router)
     return app
+
+
+def install_cors(app: FastAPI, origins: Sequence[str]) -> None:
+    """Let the listed browser origins call the API with a bearer token.
+
+    No cookies are used (``allow_credentials=False``), so CSRF does not apply:
+    a cross-site page cannot make the browser attach the Authorization header.
+    """
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(origins),
+        allow_methods=["GET", "POST", "PUT", "DELETE"],
+        allow_headers=["Authorization", "Content-Type"],
+        expose_headers=["X-Service", "X-Instance", "WWW-Authenticate"],
+        allow_credentials=False,
+        max_age=600,
+    )

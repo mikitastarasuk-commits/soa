@@ -1,10 +1,10 @@
 """catalog-service: products and their nutrition facts (Open Host Service for Diary)."""
 
 from datetime import datetime
-from typing import Self
+from typing import Annotated, Self
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Security, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import String, select
 from sqlalchemy.dialects.postgresql import insert
@@ -16,6 +16,7 @@ from calorie_tracker.catalog.domain import (
     is_valid_barcode,
     seed_product_id,
 )
+from calorie_tracker.shared.auth import CATALOG_ADMIN_ROLE, Principal, authenticate, require_role
 from calorie_tracker.shared.db import Base, utcnow
 from calorie_tracker.shared.events import Event, RoutingKey
 from calorie_tracker.shared.outbox import add_event
@@ -92,11 +93,18 @@ def _event(ctx: ServiceContext, routing_key: str, event_type: str, p: Product) -
     )
 
 
+CatalogReader = Annotated[Principal, Security(authenticate, scopes=["catalog:read"])]
+CatalogAdmin = Annotated[
+    Principal, Security(require_role(CATALOG_ADMIN_ROLE), scopes=["catalog:write"])
+]
+
 router = APIRouter(prefix="/products", tags=["products"])
 
 
 @router.get("")
-async def search_products(ctx: Ctx, session: DbSession, q: str = "") -> list[ProductOut]:
+async def search_products(
+    ctx: Ctx, session: DbSession, _: CatalogReader, q: str = ""
+) -> list[ProductOut]:
     stmt = select(Product).order_by(Product.name).limit(50)
     if q:
         stmt = stmt.where(Product.name.ilike(f"%{q}%"))
@@ -105,7 +113,7 @@ async def search_products(ctx: Ctx, session: DbSession, q: str = "") -> list[Pro
 
 
 @router.get("/barcode/{code}")
-async def get_by_barcode(code: str, ctx: Ctx, session: DbSession) -> ProductOut:
+async def get_by_barcode(code: str, ctx: Ctx, session: DbSession, _: CatalogReader) -> ProductOut:
     product = await session.scalar(select(Product).where(Product.barcode == code))
     if product is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "product not found")
@@ -113,7 +121,9 @@ async def get_by_barcode(code: str, ctx: Ctx, session: DbSession) -> ProductOut:
 
 
 @router.get("/{product_id}")
-async def get_product(product_id: UUID, ctx: Ctx, session: DbSession) -> ProductOut:
+async def get_product(
+    product_id: UUID, ctx: Ctx, session: DbSession, _: CatalogReader
+) -> ProductOut:
     product = await session.get(Product, product_id)
     if product is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "product not found")
@@ -121,7 +131,9 @@ async def get_product(product_id: UUID, ctx: Ctx, session: DbSession) -> Product
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
-async def create_product(body: ProductIn, ctx: Ctx, session: DbSession) -> ProductOut:
+async def create_product(
+    body: ProductIn, ctx: Ctx, session: DbSession, _: CatalogAdmin
+) -> ProductOut:
     async with session.begin():
         if body.barcode and await session.scalar(
             select(Product.id).where(Product.barcode == body.barcode)
@@ -141,7 +153,7 @@ async def create_product(body: ProductIn, ctx: Ctx, session: DbSession) -> Produ
 
 @router.put("/{product_id}")
 async def update_product(
-    product_id: UUID, body: ProductIn, ctx: Ctx, session: DbSession
+    product_id: UUID, body: ProductIn, ctx: Ctx, session: DbSession, _: CatalogAdmin
 ) -> ProductOut:
     async with session.begin():
         product = await session.get(Product, product_id, with_for_update=True)

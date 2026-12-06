@@ -9,10 +9,10 @@ each through the transactional inbox.
 """
 
 from datetime import date, datetime
-from typing import Self
+from typing import Annotated, Self
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, HTTPException, Response, status
+from fastapi import APIRouter, HTTPException, Response, Security, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import Insert, insert
@@ -34,6 +34,7 @@ from calorie_tracker.diary.models import (
     Saga,
     SagaLogEntry,
 )
+from calorie_tracker.shared.auth import Principal, authenticate, ensure_owner
 from calorie_tracker.shared.db import utcnow
 from calorie_tracker.shared.discovery import ServiceUnavailableError
 from calorie_tracker.shared.events import DEAD_LETTER_EXCHANGE, Event, RoutingKey
@@ -125,10 +126,17 @@ def _entry_out(e: DiaryEntry) -> EntryOut:
     )
 
 
-async def fetch_snapshot(ctx: ServiceContext, product_id: UUID) -> tuple[FoodSnapshot, str]:
-    """Fetch a FoodSnapshot from catalog-service, falling back to the local cache."""
+async def fetch_snapshot(
+    ctx: ServiceContext, product_id: UUID, principal: Principal
+) -> tuple[FoodSnapshot, str]:
+    """Fetch a FoodSnapshot from catalog-service, falling back to the local cache.
+
+    The caller's access token is relayed to catalog, which checks ``catalog:read``.
+    """
     try:
-        resp = await ctx.client("catalog").request("GET", f"/products/{product_id}")
+        resp = await ctx.client("catalog").request(
+            "GET", f"/products/{product_id}", headers=principal.authorization_header()
+        )
     except ServiceUnavailableError as exc:
         async with ctx.session() as session:
             cached = await session.get(CachedSnapshot, product_id)
@@ -145,6 +153,8 @@ async def fetch_snapshot(ctx: ServiceContext, product_id: UUID) -> tuple[FoodSna
 
     if resp.status_code == HTTP_NOT_FOUND:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "product not found in catalog")
+    if resp.status_code in {status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN}:
+        raise HTTPException(resp.status_code, f"catalog refused: {resp.json().get('detail')}")
     resp.raise_for_status()
     data = resp.json()
     per100 = data["per_100g"]
@@ -153,7 +163,9 @@ async def fetch_snapshot(ctx: ServiceContext, product_id: UUID) -> tuple[FoodSna
         data["name"],
         NutritionFacts(per100["kcal"], per100["protein"], per100["fat"], per100["carbs"]),
     )
-    return snapshot, f"HTTP/1.1 GET {resp.request.url} -> catalog {data['served_by']}"
+    return snapshot, (
+        f"HTTP/1.1 GET {resp.request.url} (Bearer relayed) -> catalog {data['served_by']}"
+    )
 
 
 def _cache_upsert(snapshot: FoodSnapshot) -> Insert:
@@ -171,13 +183,21 @@ def _cache_upsert(snapshot: FoodSnapshot) -> Insert:
     )
 
 
+DiaryReader = Annotated[Principal, Security(authenticate, scopes=["diary:read"])]
+DiaryWriter = Annotated[Principal, Security(authenticate, scopes=["diary:write"])]
+
 router = APIRouter(prefix="/diary", tags=["diary"])
 
 
 @router.get("/sagas/{saga_id}")
-async def get_saga(saga_id: UUID, session: DbSession) -> SagaOut:
+async def get_saga(saga_id: UUID, session: DbSession, principal: DiaryReader) -> SagaOut:
     found = await session.get(Saga, saga_id)
     if found is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "saga not found")
+    entry = await session.get(DiaryEntry, found.entry_id)
+    if entry is not None:
+        ensure_owner(principal, entry.user_id)
+    elif not principal.is_trusted_service:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "saga not found")
     entries = (
         await session.scalars(
@@ -196,7 +216,10 @@ async def get_saga(saga_id: UUID, session: DbSession) -> SagaOut:
 
 
 @router.get("/{user_id}/{day}")
-async def get_diary(user_id: str, day: date, ctx: Ctx, session: DbSession) -> DiaryOut:
+async def get_diary(
+    user_id: str, day: date, ctx: Ctx, session: DbSession, principal: DiaryReader
+) -> DiaryOut:
+    ensure_owner(principal, user_id)
     entries = (
         await session.scalars(
             select(DiaryEntry)
@@ -219,11 +242,12 @@ async def get_diary(user_id: str, day: date, ctx: Ctx, session: DbSession) -> Di
 
 
 @router.post("/{user_id}/{day}/entries", status_code=status.HTTP_202_ACCEPTED)
-async def add_entry(
-    user_id: str, day: date, body: EntryIn, ctx: Ctx, session: DbSession
+async def add_entry(  # noqa: PLR0913, PLR0917
+    user_id: str, day: date, body: EntryIn, ctx: Ctx, session: DbSession, principal: DiaryWriter
 ) -> EntryAcceptedOut:
-    trace = [f"gateway -> diary {ctx.producer}"]
-    snapshot, how = await fetch_snapshot(ctx, body.product_id)
+    ensure_owner(principal, user_id)
+    trace = [f"gateway -> diary {ctx.producer} (token of {principal.username})"]
+    snapshot, how = await fetch_snapshot(ctx, body.product_id, principal)
     trace.append(how)
     nutrition = calculate_nutrition(snapshot, body.grams)
 
@@ -259,11 +283,14 @@ async def add_entry(
 
 
 @router.delete("/entries/{entry_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def remove_entry(entry_id: UUID, ctx: Ctx, session: DbSession) -> Response:
+async def remove_entry(
+    entry_id: UUID, ctx: Ctx, session: DbSession, principal: DiaryWriter
+) -> Response:
     async with session.begin():
         entry = await session.get(DiaryEntry, entry_id, with_for_update=True)
         if entry is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "entry not found")
+        ensure_owner(principal, entry.user_id)
         if entry.status != EntryStatus.CONFIRMED:
             raise HTTPException(status.HTTP_409_CONFLICT, f"entry is {entry.status}")
         await session.delete(entry)

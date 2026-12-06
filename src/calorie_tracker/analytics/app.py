@@ -9,9 +9,10 @@ cancellation that overtakes its FoodEntryAdded leaves a tombstone that blocks it
 """
 
 from datetime import date, datetime, timedelta
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Security
 from pydantic import BaseModel
 from sqlalchemy import Date, String, select
 from sqlalchemy.dialects.postgresql import insert
@@ -19,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
 from calorie_tracker.analytics.domain import ensure_plausible
+from calorie_tracker.shared.auth import Principal, authenticate, ensure_owner
 from calorie_tracker.shared.db import Base
 from calorie_tracker.shared.events import Event, RoutingKey
 from calorie_tracker.shared.inbox import consume_once
@@ -188,17 +190,21 @@ class StatsOut(BaseModel):
     served_by: str
 
 
+AnalyticsReader = Annotated[Principal, Security(authenticate, scopes=["analytics:read"])]
+
 router = APIRouter(prefix="/stats", tags=["stats"])
 
 
 @router.get("/{user_id}")
-async def stats(
+async def stats(  # noqa: PLR0913, PLR0917
     user_id: str,
     ctx: Ctx,
     session: DbSession,
+    principal: AnalyticsReader,
     until: date | None = None,
     days: int = Query(default=7, ge=1, le=366),
 ) -> StatsOut:
+    ensure_owner(principal, user_id)
     end = until or date.today()  # noqa: DTZ011
     start = end - timedelta(days=days - 1)
     rows = (

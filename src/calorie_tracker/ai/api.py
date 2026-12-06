@@ -2,9 +2,15 @@
 
 The function-calling assistant, the MCP server and the A2A agents all use this
 one client, so each exposes exactly the same REST operations.
+
+Since LR5 every endpoint needs a Keycloak access token. The AI layer is a
+confidential client (``calorietrack-agents``) and gets its token with the OAuth 2.0
+Client Credentials grant; ``ClientCredentials`` fetches, caches and renews it.
 """
 
 import os
+import time
+from collections.abc import Generator
 from datetime import date
 from typing import Any
 
@@ -23,9 +29,71 @@ class ApiError(Exception):
         self.detail = detail
 
 
+class ClientCredentials(httpx.Auth):
+    """OAuth 2.0 Client Credentials grant as an httpx auth flow.
+
+    The token is cached until shortly before it expires; a 401 from the API
+    forces one renewal and a retry.
+    """
+
+    requires_response_body = True
+
+    def __init__(self, token_url: str, client_id: str, client_secret: str) -> None:
+        self._token_url = token_url
+        self._client_id = client_id
+        self._client_secret = client_secret
+        self._token: str | None = None
+        self._expires_at = 0.0
+
+    def _token_request(self) -> httpx.Request:
+        return httpx.Request(
+            "POST",
+            self._token_url,
+            data={
+                "grant_type": "client_credentials",
+                "client_id": self._client_id,
+                "client_secret": self._client_secret,
+            },
+        )
+
+    def _store(self, response: httpx.Response) -> None:
+        if response.status_code != httpx.codes.OK:
+            raise ApiError(response.status_code, f"token endpoint: {response.text}")
+        body = response.json()
+        self._token = body["access_token"]
+        self._expires_at = time.monotonic() + float(body.get("expires_in", 60)) - 30
+
+    def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response]:
+        if self._token is None or time.monotonic() >= self._expires_at:
+            self._store((yield self._token_request()))
+        request.headers["Authorization"] = f"Bearer {self._token}"
+        response = yield request
+        if response.status_code == httpx.codes.UNAUTHORIZED:
+            self._store((yield self._token_request()))
+            request.headers["Authorization"] = f"Bearer {self._token}"
+            yield request
+
+
+def auth_from_env() -> httpx.Auth | None:
+    """Client Credentials from ``OIDC_TOKEN_URL``/``OIDC_CLIENT_ID``/``OIDC_CLIENT_SECRET``."""
+    env = os.environ
+    token_url = env.get("OIDC_TOKEN_URL")
+    client_id = env.get("OIDC_CLIENT_ID")
+    if token_url and client_id:
+        return ClientCredentials(token_url, client_id, env.get("OIDC_CLIENT_SECRET", ""))
+    return None
+
+
 class CalorieTrackApi:
-    def __init__(self, base_url: str = DEFAULT_GATEWAY, timeout: float = 10.0) -> None:
-        self._http = httpx.AsyncClient(base_url=base_url.rstrip("/"), timeout=timeout)
+    def __init__(
+        self,
+        base_url: str = DEFAULT_GATEWAY,
+        timeout: float = 10.0,
+        auth: httpx.Auth | None = None,
+    ) -> None:
+        self._http = httpx.AsyncClient(
+            base_url=base_url.rstrip("/"), timeout=timeout, auth=auth or auth_from_env()
+        )
 
     async def aclose(self) -> None:
         await self._http.aclose()

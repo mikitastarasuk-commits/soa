@@ -15,6 +15,7 @@ dependencies = [
     "google-genai>=3.6.1",
     "httpx>=0.29.0",
     "mcp[cli]>=2.3.0",
+    "pyjwt[crypto]>=2.15.1",
     "sqlalchemy[asyncio]>=2.1.9",
     "uvicorn>=0.55.0",
 ]

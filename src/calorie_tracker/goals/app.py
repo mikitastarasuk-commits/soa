@@ -2,8 +2,9 @@
 
 from dataclasses import asdict
 from datetime import datetime
+from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Security, status
 from pydantic import BaseModel, Field
 from sqlalchemy import String
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +17,7 @@ from calorie_tracker.goals.domain import (
     Sex,
     calculate_daily_target,
 )
+from calorie_tracker.shared.auth import Principal, authenticate, ensure_owner
 from calorie_tracker.shared.db import Base, utcnow
 from calorie_tracker.shared.events import Event, RoutingKey
 from calorie_tracker.shared.outbox import add_event
@@ -114,11 +116,17 @@ def _emit_target(session: AsyncSession, ctx: ServiceContext, user_id: str, t: Da
     )
 
 
+GoalsReader = Annotated[Principal, Security(authenticate, scopes=["goals:read"])]
+GoalsWriter = Annotated[Principal, Security(authenticate, scopes=["goals:write"])]
+
 router = APIRouter(prefix="/goals", tags=["goals"])
 
 
 @router.put("/{user_id}")
-async def set_goal(user_id: str, body: GoalIn, ctx: Ctx, session: DbSession) -> TargetOut:
+async def set_goal(
+    user_id: str, body: GoalIn, ctx: Ctx, session: DbSession, principal: GoalsWriter
+) -> TargetOut:
+    ensure_owner(principal, user_id)
     async with session.begin():
         goal = await session.get(NutritionGoal, user_id, with_for_update=True)
         if goal is None:
@@ -141,7 +149,10 @@ async def set_goal(user_id: str, body: GoalIn, ctx: Ctx, session: DbSession) -> 
 
 
 @router.get("/{user_id}/target")
-async def get_target(user_id: str, ctx: Ctx, session: DbSession) -> TargetOut:
+async def get_target(
+    user_id: str, ctx: Ctx, session: DbSession, principal: GoalsReader
+) -> TargetOut:
+    ensure_owner(principal, user_id)
     goal = await session.get(NutritionGoal, user_id)
     if goal is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "goal is not set")
@@ -149,7 +160,10 @@ async def get_target(user_id: str, ctx: Ctx, session: DbSession) -> TargetOut:
 
 
 @router.post("/{user_id}/weights", status_code=status.HTTP_201_CREATED)
-async def record_weight(user_id: str, body: WeightIn, ctx: Ctx, session: DbSession) -> TargetOut:
+async def record_weight(
+    user_id: str, body: WeightIn, ctx: Ctx, session: DbSession, principal: GoalsWriter
+) -> TargetOut:
+    ensure_owner(principal, user_id)
     async with session.begin():
         goal = await session.get(NutritionGoal, user_id, with_for_update=True)
         if goal is None:

@@ -11,6 +11,10 @@ def _container_ip() -> str:
     return socket.gethostbyname(socket.gethostname())
 
 
+def _split(value: str) -> tuple[str, ...]:
+    return tuple(item.strip() for item in value.split(",") if item.strip())
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     service_name: str
@@ -20,6 +24,10 @@ class Settings:
     consul_url: str = "http://consul:8500"
     rabbitmq_url: str = "amqp://guest:guest@rabbitmq:5672/"
     database_url: str | None = None
+    oidc_issuer: str | None = None
+    oidc_jwks_url: str | None = None
+    oidc_audience: str = "calorietrack-api"
+    cors_allowed_origins: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls) -> Self:
@@ -32,7 +40,19 @@ class Settings:
             consul_url=env.get("CONSUL_URL", "http://consul:8500"),
             rabbitmq_url=env.get("RABBITMQ_URL", "amqp://guest:guest@rabbitmq:5672/"),
             database_url=env.get("DATABASE_URL"),
+            oidc_issuer=env.get("OIDC_ISSUER"),
+            oidc_jwks_url=env.get("OIDC_JWKS_URL"),
+            oidc_audience=env.get("OIDC_AUDIENCE", "calorietrack-api"),
+            cors_allowed_origins=_split(env.get("CORS_ALLOWED_ORIGINS", "")),
         )
+
+    @property
+    def jwks_url(self) -> str | None:
+        if self.oidc_jwks_url:
+            return self.oidc_jwks_url
+        if self.oidc_issuer:
+            return f"{self.oidc_issuer.rstrip('/')}/protocol/openid-connect/certs"
+        return None
 
     @property
     def consul_service_id(self) -> str:
