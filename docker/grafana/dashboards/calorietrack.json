@@ -140,7 +140,7 @@
       "type": "prometheus",
       "uid": "prometheus"
      },
-     "expr": "sum(rate(calorietrack_http_requests_total{status=~\"5..\"}[1m])) / clamp_min(sum(rate(calorietrack_http_requests_total[1m])), 1e-9)",
+     "expr": "(sum(rate(calorietrack_http_requests_total{status=~\"5..\"}[1m])) or vector(0)) / clamp_min(sum(rate(calorietrack_http_requests_total[1m])), 1e-9)",
      "legendFormat": "",
      "instant": true,
      "range": false

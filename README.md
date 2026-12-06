@@ -18,6 +18,12 @@
 | `notification` | консьюмер подій, «push» у лог | без публічного API |
 | `keycloak` | OAuth 2.0 / OIDC authorization server (реалми `calorietrack`, `partner`) | http://localhost:8180 (`admin` / `admin`) |
 | `web` | SPA для входу (Authorization Code + PKCE) і викликів API з браузера | http://localhost:3000 |
+| `prometheus` | метрики (Consul SD), правила алертів | http://localhost:9090 |
+| `alertmanager` | маршрутизація алертів → n8n | http://localhost:9093 |
+| `grafana` | дашборд «CalorieTrack — спостережуваність» | http://localhost:3001 (`admin` / `admin`) |
+| `loki` + `alloy` | централізовані JSON-логи всіх контейнерів | через Grafana → Explore |
+| `jaeger` | розподілене трасування (OTLP) | http://localhost:16686 |
+| `n8n` | автоматична реакція на інциденти | http://localhost:5678 (`admin@calorietrack.local` / `Calorietrack1`) |
 
 ## Запуск
 
@@ -78,6 +84,27 @@ uv run python scripts/oauth_login.py alice alice --show flow  # Authorization Co
 
 Скрипти ЛР2–ЛР4 беруть токен через `scripts/agent_token.sh`. Для асистента з хоста:
 `OIDC_TOKEN_URL=http://localhost:8180/realms/calorietrack/protocol/openid-connect/token OIDC_CLIENT_ID=calorietrack-agents OIDC_CLIENT_SECRET=agents-secret`.
+
+## ЛР6: Спостережуваність і AIOps
+
+| Вимога | Реалізація |
+|---|---|
+| Метрики p50/p95/p99, throughput, error rate | `prometheus_client` у кожному сервісі (порт 9100, Consul SD) + метрики Traefik (координатор) |
+| Структуровані логи з trace ID | JSON-рядок на подію з `trace_id`/`span_id` (`shared/observability.py`), Alloy → Loki |
+| Розподілене трасування | OpenTelemetry (W3C `traceparent`) через HTTP, SQL і RabbitMQ (`Event.trace_context`) → Jaeger |
+| Дашборд | Grafana: стан кластера, затримки, розподіл за шардами, replication lag, бізнес-метрики, логи |
+| Алерти | `docker/prometheus/rules.yml`: інстанс недоступний, p99 > 500 мс, replication lag > 5 с, backlog черги, outbox |
+| n8n incident response | Alertmanager → webhook n8n → контекст з Prometheus/Loki → Gemini-тріаж → тікет `INC-NNNN` у БД `incidents` (+ Slack, якщо є `SLACK_WEBHOOK_URL`) |
+
+```bash
+docker compose up -d --build
+./scripts/demo_observability.sh        # навантаження + три інциденти (інстанс down, lag, затримка)
+uv run python scripts/load.py --rps 8  # лише навантаження
+docker compose exec postgres psql -U incidents -d incidents -c "select key, status, severity, title from incidents"
+```
+
+Replication lag — це затримка між появою події (`occurred_at`) і її обробкою read model-ом (analytics, diary saga), а також вік найстарішої події в outbox і довжина черг RabbitMQ.
+Затримку для демо створює `tc netem` у мережевому просторі контейнерів catalog (sidecar `nicolaka/netshoot`).
 
 ## Розробка
 
